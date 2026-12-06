@@ -47,6 +47,9 @@ TREE: Dict[str, tuple] = {
         "write.activation.submit", "write.activation.wait",
         "write.gradient.submit", "write.gradient.wait",
         "host.read", "host.write",
+        # base: partition files read only for another partition's boundary
+        # rows (gather / regather), input features vs hidden activations
+        "host.read.neighbor_features", "host.read.neighbor_activations",
     ),
     "ftl": (
         "map.alloc", "map.unmap",

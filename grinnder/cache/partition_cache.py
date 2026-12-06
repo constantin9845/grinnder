@@ -16,7 +16,7 @@ from typing import Dict, List, Literal, Optional, Set, Tuple
 import torch
 
 from grinnder.buffer.host import HostBuffer
-from grinnder.stats import timed
+from grinnder.stats import stat, timed
 from grinnder.storage.backend import StorageBackend
 from grinnder.utils import get_available_host_memory
 
@@ -394,7 +394,16 @@ class PartitionCache:
 
         for key in missing:
             _, pid = key
-            self.host_buffers[layer_id].storage_to_cpu(phase, pid=pid)
+            # A partition other than the target is read only for its boundary
+            # rows: time it separately (scripts/neighbor_read_share.py).
+            ssd_key = None
+            if pid != target_pid:
+                kind = "features" if layer_id == 0 else "activations"
+                ssd_key = f"ssd.host.read.neighbor_{kind}"
+                nbytes = self._partition_bytes(layer_id, pid)
+                stat.breakdown.count(f"base.neighbor_{kind}.loads")
+                stat.breakdown.count(f"base.neighbor_{kind}.bytes", nbytes)
+            self.host_buffers[layer_id].storage_to_cpu(phase, pid=pid, ssd_key=ssd_key)
             self._cached_partitions[key] = True
             self._resident_activation_bytes += self._partition_bytes(layer_id, pid)
             self._cache_tracker.add_partition(layer_id, pid, self._partition_bytes(layer_id, pid))
@@ -433,6 +442,11 @@ class PartitionCache:
             for j, b in enumerate(boundaries)
             if j != target_pid and b is not None
         )
+        # Bytes of boundary rows this gather uses, against the neighbor
+        # partition bytes read from the SSD (read amplification, see
+        # scripts/neighbor_read_share.py).
+        kind = "features" if layer_id == 0 else "activations"
+        stat.breakdown.count(f"base.neighbor_{kind}.needed_bytes", copy_bytes)
 
         # The previous gather was already waited for; make sure its copies
         # (and keep_alive) are gone before its reservation is dropped.

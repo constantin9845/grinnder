@@ -1213,10 +1213,13 @@ class HostBuffer:
         """Re-allocate host tensor if it was freed by cache eviction."""
         self.allocate(pid)
 
-    def storage_to_cpu(self, phase = "none", pid: Optional[int] = None) -> None:
+    def storage_to_cpu(
+        self, phase="none", pid: Optional[int] = None, ssd_key: Optional[str] = None
+    ) -> None:
         """Load partition(s) from NVMe to host cache via io_uring.
 
         Re-allocates host tensor if previously freed by cache eviction.
+        ssd_key: time-breakdown key for the read's wait (default ssd.host.read).
         """
         assert self._backend is not None
         if pid is not None:
@@ -1224,7 +1227,7 @@ class HostBuffer:
             file_id = f"{self._file_prefix}_p{pid}"
             t0 = time.perf_counter_ns()
             h = self._backend.host_read(file_id, self._tensors[pid])
-            self._backend.wait(h)
+            self._backend.wait(h, key=ssd_key)
             tn = time.perf_counter_ns()
 
             stat.load_CPU_timestamp(phase, t0, tn)
