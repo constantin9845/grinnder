@@ -348,9 +348,14 @@ class StorageBackend:
         return None
 
 
-    @timed("ssd.host.read")
-    def host_read(self, file_id: str, tensor: Tensor, async_: bool = True) -> int:
+    def host_read(
+        self, file_id: str, tensor: Tensor, async_: bool = True, key: Optional[str] = None
+    ) -> int:
         """Read a file into a CPU tensor via io_uring (base mode).
+
+        key: time-breakdown key (default ssd.host.read). It covers the submit
+        as well as wait(): io_uring submission already waits for earlier
+        chunks when its queue is full, so most of a large read happens here.
 
         Returns:
             Handle for wait().
@@ -360,10 +365,12 @@ class StorageBackend:
         assert not tensor.is_cuda, "host_read requires a CPU tensor"
         assert tensor.is_contiguous(), "host_read requires contiguous tensor"
 
-        h = self._io_engine.submit_read(
-            path, tensor, 0, tensor.numel() * tensor.element_size()
-        )
-        self._handle_keys[h] = "ssd.host.read"
+        key = key or "ssd.host.read"
+        with stat.timed(key):
+            h = self._io_engine.submit_read(
+                path, tensor, 0, tensor.numel() * tensor.element_size()
+            )
+        self._handle_keys[h] = key
         return h
 
     def wait(self, handle: Optional[int], key: Optional[str] = None) -> None:

@@ -1226,8 +1226,8 @@ class HostBuffer:
             self._ensure_allocated(pid)
             file_id = f"{self._file_prefix}_p{pid}"
             t0 = time.perf_counter_ns()
-            h = self._backend.host_read(file_id, self._tensors[pid])
-            self._backend.wait(h, key=ssd_key)
+            h = self._backend.host_read(file_id, self._tensors[pid], key=ssd_key)
+            self._backend.wait(h)   # same key as the submit
             tn = time.perf_counter_ns()
 
             stat.load_CPU_timestamp(phase, t0, tn)
