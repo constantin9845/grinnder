@@ -88,6 +88,7 @@ class Trainer:
             io_mode=config.io_mode,
             gds=bool(self.backend is not None and self.backend.gds),
             row_order=config.row_order,
+            grad_dedup=config.grad_dedup,
             pool_size=config.pool_size,
             num_parts=config.num_parts,
         )
@@ -114,6 +115,8 @@ class Trainer:
                     backend=self.backend,
                     file_prefix=f"grad_l{l}",
                     kind="gradient",
+                    # ours only: one gradient row per node (read-modify-write)
+                    grad_dedup=config.grad_dedup and config.io_mode == "ours",
                 )
             )
 

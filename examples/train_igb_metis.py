@@ -110,10 +110,18 @@ def main():
                              "partition by which partitions need them as boundary rows, so "
                              "boundary reads are fewer and larger. Same results. Uses the same "
                              "partition cache. Ignored with --io_mode base.")
+    parser.add_argument("--grad_dedup", action="store_true",
+                        help="Ours only, off by default. Store one gradient row per node: each "
+                             "partition adds its gradient rows into the owners' gradient tensors "
+                             "(read-modify-write) instead of writing its own copy. Less SSD "
+                             "space, more small reads/writes. Ignored with --io_mode base.")
     args = parser.parse_args()
     if args.row_order == "grouped" and args.io_mode != "ours":
         print("--row_order grouped only applies to io_mode=ours; using original")
         args.row_order = "original"
+    if args.grad_dedup and args.io_mode != "ours":
+        print("--grad_dedup only applies to io_mode=ours; ignored")
+        args.grad_dedup = False
     cache_size_gb = parse_size_gb(args.cache_size) if args.cache_size else 0.0
     if args.io_mode == "base" and args.cache_mode != "partition_lru":
         print(f"io_mode=base uses cache_mode=partition_lru (was {args.cache_mode})")
@@ -162,12 +170,14 @@ def main():
         cache_size_gb=cache_size_gb,
         gds=bool(args.gds) and args.io_mode == "ours",
         row_order=args.row_order,
+        grad_dedup=args.grad_dedup,
     )
     print(
         f"\nIO mode: {config.io_mode}"
         + (f", Cache size: {cache_size_gb:.2f}GB" if config.io_mode == "base" and cache_size_gb else "")
         + (f", GDS: {'on' if config.gds else 'off'}" if config.io_mode == "ours" else "")
         + f", Row order: {config.row_order}"
+        + (f", Gradient dedup: {'on' if config.grad_dedup else 'off'}" if config.io_mode == "ours" else "")
     )
     print(
         f"\nMode: {config.mode}, Partitions: {config.num_parts}, "

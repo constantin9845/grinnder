@@ -111,6 +111,7 @@ class HostBuffer:
         lazy: bool = True,
         kind: str = "activation",
         pin_memory: bool = False,
+        grad_dedup: bool = False,
     ):
         self.num_parts = num_parts
         self.part_sizes = part_sizes
@@ -167,6 +168,16 @@ class HostBuffer:
         self._contrib: Dict[int, Tuple[str, Dict[int, Tuple[int, int, Optional[Tensor]]]]] = {}
         # file ids of contribution writes still in flight
         self._pending_contrib: List[str] = []
+
+        # grad_dedup (ours, --grad_dedup): one SSD tensor per partition
+        # ("<prefix>_p<pid>", one row per node) instead of one contribution per
+        # writer. Each writer adds its rows in with a read-modify-write.
+        # _touched[pid][row]: the row already holds a partial sum in this pass
+        # (otherwise it is written without reading it first).
+        self._grad_dedup = grad_dedup
+        self._touched: List[Optional[np.ndarray]] = [None] * num_parts
+        # job ids of row writes (read-modify-write) still in flight
+        self._pending_row_writes: List[int] = []
 
 
     @property
@@ -845,9 +856,12 @@ class HostBuffer:
 
     @staticmethod
     @timed("ftl.runs.merge")
-    def _merge_runs(dev_offs: np.ndarray, gpu_rows: np.ndarray, row_bytes: int) -> Tensor:
+    def _merge_runs(
+        dev_offs: np.ndarray, gpu_rows: np.ndarray, row_bytes: int, count: bool = True
+    ) -> Tensor:
         """Merge rows that are back to back both on the device and in the GPU
-        tensor into runs of (dev_off, gpu_off, size), in bytes."""
+        tensor into runs of (dev_off, gpu_off, size), in bytes.
+        count=False: not a read, keep it out of the ftl.* read counters."""
         n = len(dev_offs)
         if n == 0:
             return torch.empty((0, 3), dtype=torch.int64)
@@ -856,9 +870,10 @@ class HostBuffer:
         ) + 1
         starts = np.concatenate(([0], breaks))
         lens = np.diff(np.concatenate((starts, [n])))
-        stat.breakdown.count("ftl.rows.in", n)
-        stat.breakdown.count("ftl.runs.out", len(starts))
-        stat.breakdown.count("ftl.bytes.read", int(n) * row_bytes)
+        if count:
+            stat.breakdown.count("ftl.rows.in", n)
+            stat.breakdown.count("ftl.runs.out", len(starts))
+            stat.breakdown.count("ftl.bytes.read", int(n) * row_bytes)
         runs = np.stack(
             [dev_offs[starts], gpu_rows[starts] * row_bytes, lens * row_bytes], axis=1
         ).astype(np.int64)
@@ -937,7 +952,9 @@ class HostBuffer:
 
         t0 = time.perf_counter_ns()
         stream.wait_stream(torch.cuda.current_stream(gpu_target.device))
-        if self._accumulate:
+        if self._accumulate and self._grad_dedup:
+            pending = self._read_gradient_dedup(pid, gpu_target, stream)
+        elif self._accumulate:
             pending = self._read_gradient(pid, gpu_target, stream)
         else:
             # Whole tensor: the FTL's page runs, as written. Works for any row
@@ -982,6 +999,8 @@ class HostBuffer:
         self.wait_accumulations()
         self._accumulate = True
         self._contrib = {}
+        # grad_dedup: every row starts the pass without a partial sum.
+        self._touched = [None] * self.num_parts
 
     def accumulate_raw(
         self,
@@ -1001,6 +1020,9 @@ class HostBuffer:
             "call begin_accumulation() before accumulate_raw()"
         )
         assert gpu_grad.is_cuda and gpu_grad.is_contiguous()
+        if self._grad_dedup:
+            self._accumulate_rmw(pid, gpu_grad, boundaries, stream)
+            return
 
         # Keep at most one contribution write in flight (bounds GPU memory
         # held by pending writes); it had the previous partition's whole
@@ -1034,10 +1056,165 @@ class HostBuffer:
 
     @timed("ssd.write.gradient.wait")
     def wait_accumulations(self) -> None:
-        """Wait for in-flight contribution writes of this buffer."""
+        """Wait for in-flight contribution / row writes of this buffer."""
         if self._pending_contrib:
             self._backend.wait_gpu_writes(file_ids=self._pending_contrib)
             self._pending_contrib = []
+        if self._pending_row_writes:
+            jobs, self._pending_row_writes = self._pending_row_writes, []
+            for job in jobs:
+                self._ops.gpu_write_wait(job)
+
+    # ---- grad_dedup: one gradient row per node, read-modify-write ----------
+
+    def _ensure_grad_mapped(self, pid: int, dtype: torch.dtype) -> None:
+        """Give partition pid's gradient tensor its FTL pages (once per run;
+        the mapping is kept and overwritten in place, like activations)."""
+        ftl = self._backend.host_ftl
+        file_id = self._file_id(pid)
+        if file_id in ftl.tensor_table:
+            return
+        shape = (self.part_sizes[pid], self.embedding_dim)
+        with stat.timed("ftl.map.alloc"):
+            # Only the shape and dtype matter: map without data.
+            meta = ftl.map_tensor(file_id, torch.empty(shape, dtype=dtype, device="meta"))
+        stat.breakdown.count("ftl.map.alloc")
+        stat.breakdown.count("ftl.pages.alloc", meta["num_pages"])
+
+    def _accumulate_rmw(
+        self,
+        pid: int,
+        gpu_grad: Tensor,
+        boundaries: List[Optional[Tensor]],
+        stream: torch.cuda.Stream,
+    ) -> None:
+        """grad_dedup: add partition pid's input gradient (gathered layout
+        [intra(pid) | boundary_from_p0 | ...]) into the gradient tensors of
+        the partitions those rows belong to.
+
+        Rows that already hold a partial sum from an earlier writer in this
+        pass are read back, added on the GPU and written again; rows touched
+        for the first time are written directly. Rows are handled in SSD
+        order per source partition, so rows next to each other on the SSD
+        (e.g. boundary rows under --row_order grouped) become one read and
+        one write. The read is waited for here; the write runs in the
+        background (wait_accumulations / d2h_synchronize).
+        """
+        # Earlier row writes must land before their rows are read back.
+        self.wait_accumulations()
+
+        ftl = self._backend.host_ftl
+        dim = gpu_grad.size(1)
+        row_bytes = dim * gpu_grad.element_size()
+        device = gpu_grad.device
+
+        segments = self._gather_segments(pid, boundaries, gpu_grad.size(0))
+        assert len(segments[0][1]) == self.part_sizes[pid], (
+            f"partition {pid}: gradient has {len(segments[0][1])} own rows, "
+            f"partition has {self.part_sizes[pid]}"
+        )
+
+        # For every row, in write order (per source partition, sorted by row):
+        # its row in gpu_grad, its device offset, whether it already holds a
+        # partial sum.
+        order_parts, dev_parts, was_parts = [], [], []
+        gpu_off = 0
+        with stat.timed("ftl.translate.rows"):
+            for src, rows in segments:
+                n = len(rows)
+                if n == 0:
+                    continue
+                self._ensure_grad_mapped(src, gpu_grad.dtype)
+                srt = np.argsort(rows, kind="stable")
+                rows_sorted = rows[srt]
+                order_parts.append(gpu_off + srt)
+                dev_parts.append(
+                    ftl.get_row_file_offsets(self._file_id(src), rows_sorted, row_bytes)
+                    .astype(np.int64)
+                )
+                touched = self._touched[src]
+                if touched is None:
+                    touched = np.zeros(self.part_sizes[src], dtype=bool)
+                    self._touched[src] = touched
+                was_parts.append(touched[rows_sorted])   # copy, before marking
+                touched[rows_sorted] = True
+                gpu_off += n
+        assert gpu_off == gpu_grad.size(0), (
+            f"Gradient has {gpu_grad.size(0)} rows, layout needs {gpu_off}"
+        )
+        order = np.concatenate(order_parts)
+        dev = np.concatenate(dev_parts)
+        rmw_pos = np.flatnonzero(np.concatenate(was_parts))   # write positions to read first
+        n_rows = len(order)
+
+        read_runs = self._merge_runs(dev[rmw_pos], np.arange(len(rmw_pos)), row_bytes)
+        write_runs = self._merge_runs(dev, np.arange(n_rows), row_bytes, count=False)
+
+        stream.wait_stream(torch.cuda.current_stream(device))
+        with torch.cuda.stream(stream), torch.no_grad():
+            out = gpu_grad.index_select(0, torch.from_numpy(order).to(device))
+            if len(rmw_pos):
+                prev = torch.empty((len(rmw_pos), dim), dtype=gpu_grad.dtype, device=device)
+                with stat.timed("ssd.read.gradient.submit"):
+                    rjob = self._submit_read(prev, read_runs)
+                if trace.recording and rjob is not None:
+                    trace.event("job", job=rjob, what="gradient.rmw_read", pid=pid,
+                                rows=len(rmw_pos), runs=read_runs.size(0))
+                with stat.timed("ssd.read.gradient.wait"):
+                    self._ops.gather_wait(rjob)
+                with stat.timed("compute.grad_sum"):
+                    out.index_add_(0, torch.from_numpy(rmw_pos).to(device), prev)
+            # The job keeps `out` alive and starts after the add (stream order).
+            wjob = self._submit_write(out, write_runs)
+        if wjob is not None:
+            self._pending_row_writes.append(wjob)
+            if trace.recording:
+                trace.event("job", job=wjob, what="write.gradient.rows", pid=pid,
+                            rows=n_rows, runs=write_runs.size(0))
+
+        stat.breakdown.count("grad.rows.written", n_rows)
+        stat.breakdown.count("grad.rows.rmw", len(rmw_pos))
+        stat.breakdown.count("grad.write.runs", write_runs.size(0))
+        stat.breakdown.count("grad.rmw.read.runs", read_runs.size(0))
+        with stat.timed("ftl.log"):
+            print(
+                f"[grad_rmw] {self._file_prefix} pid={pid} rows={n_rows} "
+                f"read_back={len(rmw_pos)} read_runs={read_runs.size(0)} "
+                f"write_runs={write_runs.size(0)}"
+            )
+
+    def _read_gradient_dedup(
+        self, pid: int, gpu_target: Tensor, stream: torch.cuda.Stream
+    ) -> "PendingRead":
+        """grad_dedup: partition pid's gradient is one tensor: read it whole.
+        Rows nobody wrote in this pass are zero."""
+        touched = self._touched[pid]
+        if touched is None or not touched.any():
+            with torch.cuda.stream(stream), torch.no_grad():
+                gpu_target.zero_()
+            return PendingRead(self._ops, [], kind="gradient")
+
+        file_id = self._file_id(pid)
+        with stat.timed("ftl.runs.build"):
+            runs = self._backend.host_ftl.get_tensor_io_runs(file_id)
+            runs_t = torch.tensor(runs, dtype=torch.int64).reshape(-1, 3)
+        with torch.cuda.stream(stream):
+            job = self._submit_read(gpu_target, runs_t)
+        if trace.recording and job is not None:
+            trace.event("job", job=job, what="gradient.own", pid=pid,
+                        file=file_id, rows=self.part_sizes[pid])
+
+        post = None
+        if not touched.all():
+            idx = torch.from_numpy(np.flatnonzero(~touched))
+
+            def post():
+                with torch.cuda.stream(stream), torch.no_grad():
+                    gpu_target.index_fill_(0, idx.to(gpu_target.device), 0)
+
+        with stat.timed("ftl.log"):
+            print(f"[read_grad] {file_id} runs={runs_t.size(0)} (dedup)")
+        return PendingRead(self._ops, [job], post, kind="gradient")
 
     def _read_gradient(
         self, pid: int, gpu_target: Tensor, stream: torch.cuda.Stream

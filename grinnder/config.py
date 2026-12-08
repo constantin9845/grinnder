@@ -77,6 +77,16 @@ class GriNNderConfig:
     #               applied on top of the partition cache at load time.
     row_order: Literal["original", "grouped"] = "original"
 
+    # Ours only: how gradients are kept on the SSD during backward.
+    #   False: each partition writes its whole input gradient once (one
+    #          sequential write); the owner sums the copies when it reads.
+    #          Boundary rows are stored once per partition that uses them.
+    #   True:  one gradient row per node: each partition adds its rows into
+    #          the owners' gradient tensors (read-modify-write of the rows
+    #          that already hold a partial sum). Less SSD space, more small
+    #          reads/writes; --row_order grouped makes them larger.
+    grad_dedup: bool = False
+
     # Ours only: SSD <-> GPU data path of the FTL reads and writes.
     #   False: NVMe passthrough on the raw device + pinned host buffer.
     #   True:  cuFile batch I/O (GPUDirect Storage), with the C++
