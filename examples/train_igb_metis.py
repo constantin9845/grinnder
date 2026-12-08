@@ -12,6 +12,7 @@ Usage:
 
 import argparse
 import statistics
+import sys
 import time
 
 import torch
@@ -116,6 +117,11 @@ def main():
                              "(read-modify-write) instead of writing its own copy. Less SSD "
                              "space, more small reads/writes. Ignored with --io_mode base.")
     args = parser.parse_args()
+    if args.grad_dedup:
+        # Dedup adds rows into existing gradient pages (partial-page overwrites
+        # within an epoch), which flash cannot do in place.
+        print("Error: dedup creates overwrites", file=sys.stderr)
+        sys.exit(1)
     if args.row_order == "grouped" and args.io_mode != "ours":
         print("--row_order grouped only applies to io_mode=ours; using original")
         args.row_order = "original"
