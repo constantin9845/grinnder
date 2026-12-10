@@ -678,7 +678,7 @@ class Trainer:
             pool_idx = i % pool_size
             trace.event("partition", phase="forward", layer=layer_id, pid=pid)
 
-            # Wait for H2D of current partition
+            # Sync point for async feature reads
             self.device_features[layer_id].h2d_synchronize(
                 self.streams.h2d[pool_idx]
             )
