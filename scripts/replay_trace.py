@@ -433,6 +433,11 @@ def compute_breakdown(path: str) -> dict:
     on the thread of the event that ends it (else on the thread of the event
     before), and to the current phase. Exclusive times: they add up to the
     "compute" row of the replay.
+
+    Also: calls per timer, the longest single stretches (one-off stalls such
+    as a trace flush, which the recording thread does inline), and the rows
+    the host FTL translated, from the "job" events of gathers and gradient
+    row writes.
     """
     evs = []
     with open(path) as f:
@@ -445,7 +450,7 @@ def compute_breakdown(path: str) -> dict:
             if ev.startswith("gds.") and ev not in ("gds.wait_begin", "gds.wait_end"):
                 continue                     # worker events, and submit (no timer change)
             a = e.get("args") or {}
-            evs.append((e["seq"], e["t_ns"], e["tid"], ev, a.get("key") or a.get("phase")))
+            evs.append((e["seq"], e["t_ns"], e["tid"], ev, a))
     evs.sort()
 
     stacks: Dict[int, List[str]] = {}
@@ -456,7 +461,10 @@ def compute_breakdown(path: str) -> dict:
     prev_t: Optional[int] = None
     prev_tid: Optional[int] = None
     total = 0.0
-    for _seq, t, tid, ev, arg in evs:
+    calls: Dict[str, int] = {}
+    top: List[Tuple[int, int, str, str]] = []   # min-heap (dt, seq, timer, phase)
+    rows = 0
+    for seq, t, tid, ev, a in evs:
         if prev_t is not None and not in_wait and t > prev_t:
             dt = t - prev_t
             st = stacks.get(tid) or stacks.get(prev_tid) or []
@@ -464,22 +472,40 @@ def compute_breakdown(path: str) -> dict:
             by_key[key] = by_key.get(key, 0.0) + dt
             by_phase[phase] = by_phase.get(phase, 0.0) + dt
             total += dt
+            item = (dt, seq, key, phase)
+            if len(top) < 5:
+                heapq.heappush(top, item)
+            elif item > top[0]:
+                heapq.heapreplace(top, item)
         prev_t, prev_tid = t, tid
         if ev == "begin":
-            stacks.setdefault(tid, []).append(arg)
+            k = a.get("key")
+            stacks.setdefault(tid, []).append(k)
+            calls[k] = calls.get(k, 0) + 1
         elif ev == "end":
+            k = a.get("key")
             st = stacks.get(tid, [])
-            if arg in st:
-                del st[len(st) - 1 - st[::-1].index(arg)]
+            if k in st:
+                del st[len(st) - 1 - st[::-1].index(k)]
         elif ev == "phase":
-            phase = arg
+            phase = a.get("phase")
+        elif ev == "job":
+            if a.get("what") == "gather":
+                rows += int(a.get("target_rows", 0)) + int(a.get("boundary_rows", 0))
+            elif a.get("what") == "write.gradient.rows":
+                rows += int(a.get("rows", 0))
         elif ev == "gds.wait_begin":
             in_wait = True
         elif ev == "gds.wait_end":
             in_wait = False
         elif ev == "epoch.end":
             break
-    return {"total_ns": total, "by_phase": by_phase, "by_timer": by_key}
+    return {
+        "total_ns": total, "by_phase": by_phase, "by_timer": by_key, "calls": calls,
+        "longest": [{"ns": d, "seq": q, "timer": k, "phase": ph}
+                    for d, q, k, ph in sorted(top, reverse=True)],
+        "rows_translated": rows,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -573,9 +599,20 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("  by phase:")
         for k, v in sorted(comp["by_phase"].items(), key=lambda kv: -kv[1]):
             print(f"    {k:28}{fmt_t(v):>12}{v / tot:8.1%}")
-        print("  by timer (innermost open timer, exclusive; top 20):")
+        print("  by timer (innermost open timer, exclusive; top 20):"
+              f"{'calls':>25}{'per call':>12}")
         for k, v in sorted(comp["by_timer"].items(), key=lambda kv: -kv[1])[:20]:
-            print(f"    {k:28}{fmt_t(v):>12}{v / tot:8.1%}")
+            n = comp["calls"].get(k, 0)
+            per = fmt_t(v / n) if n else ""
+            print(f"    {k:28}{fmt_t(v):>12}{v / tot:8.1%}{n:>10}{per:>12}")
+        print("  longest single stretches (seq = trace line of the event that ends it):")
+        for x in comp["longest"]:
+            print(f"    {fmt_t(x['ns']):>12}  in {x['timer']} ({x['phase']}), seq {x['seq']}")
+        if comp["rows_translated"]:
+            r = comp["rows_translated"]
+            tr = comp["by_timer"].get("ftl.translate.rows", 0.0)
+            print(f"  rows translated by the host FTL (gathers + gradient row writes): {r}"
+                  f"  -> ftl.translate.rows {tr / r:.0f} ns/row")
     if res["orphan_waits"]:
         print(f"\nnote: {res['orphan_waits']} wait(s) on jobs from an earlier epoch counted as complete")
     if res["overlapping_waits"]:

@@ -206,6 +206,7 @@ def test_compute_breakdown_by_timer_and_phase(tmp_path):
     w.ev(0, "epoch.begin", epoch=1)
     w.ev(0, "phase", phase="forward")
     w.ev(0, "begin", key="A")
+    w.ev(5, "job", job=0, what="gather", target_rows=3, boundary_rows=2)
     w.ev(10, "begin", key="B")
     w.ev(15, "gds.io_done", job=0, batch=0, io=0, dev_off=0, bytes=PAGE, ok=1)  # worker: ignored
     w.ev(30, "end", key="B")
@@ -218,6 +219,10 @@ def test_compute_breakdown_by_timer_and_phase(tmp_path):
     assert c["total_ns"] == 90
     assert c["by_timer"] == {"A": 40, "B": 20, "(no timer)": 30}
     assert c["by_phase"] == {"forward": 60, "backward": 30}
+    assert c["calls"] == {"A": 1, "B": 1}
+    assert [(x["ns"], x["timer"], x["phase"]) for x in c["longest"][:3]] == [
+        (30, "(no timer)", "backward"), (20, "A", "forward"), (20, "B", "forward")]
+    assert c["rows_translated"] == 5
 
 
 def test_cli_json(tmp_path, capsys):
