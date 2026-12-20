@@ -52,11 +52,13 @@ def one_job(w, job, op, submit, start, ios, batch_t0, batch_t1, end, ios_t=None)
 def run(path, **kw):
     jobs, caller = rt.load_trace(path)
     allow = kw.pop("allow_orphans", False)
-    return rt.replay(jobs, caller, rt.Params(**kw), allow_orphans=allow)
+    batched = kw.pop("batched", False)
+    return rt.replay(jobs, caller, rt.Params(**kw), allow_orphans=allow, batched=batched)
 
 
-def test_striped_read_replaces_the_measured_wait(tmp_path):
+def test_measured_wait_is_replaced_by_die_time(tmp_path):
     # One 128 KiB read = pages 0..7 = 8 different dies -> 40 us on the die model.
+    # The measured wait (FEMU GDS: ~490 us) must not appear anywhere.
     w = TraceWriter(tmp_path / "t.jsonl")
     w.ev(0, "epoch.begin", epoch=1)
     w.ev(1_000, "gds.submit", job=0, op="read")
@@ -71,11 +73,10 @@ def test_striped_read_replaces_the_measured_wait(tmp_path):
     res = run(w.save())
 
     # ready = 1 + 2 = 3 us, die end = 3 + 40 = 43 us, caller waits from 10 us.
-    assert res["replay_wait_ns"] == 33_000
-    assert res["measured_wait_ns"] == 490_100
-    assert res["measured_epoch_ns"] == 600_000
-    # 43 us at wait_end, then 600 - 500.1 us of measured compute after it
-    assert res["replay_epoch_ns"] == 43_000 + 99_900
+    assert res["ssd_wait_ns"] == 33_000
+    # compute: 10 us before the wait + 99.9 us after it
+    assert res["compute_ns"] == 10_000 + 99_900
+    assert res["epoch_ns"] == 43_000 + 99_900
 
 
 def test_pages_on_one_die_serialize(tmp_path):
@@ -87,7 +88,7 @@ def test_pages_on_one_die_serialize(tmp_path):
     w.ev(0, "gds.wait_begin", job=0)
     w.ev(20, "gds.wait_end", job=0)
     res = run(w.save())
-    assert res["replay_wait_ns"] == 8 * R
+    assert res["ssd_wait_ns"] == 8 * R
 
 
 def test_die_mapping_matches_host_ftl():
@@ -106,7 +107,7 @@ def test_queue_depth_delays_ios_when_full():
     assert rt.DieModel(rt.Params()).run(ios, 0.0, q=2, c_sub=5_000.0) == R + 5_000
 
 
-def test_jobs_hold_the_ssd_one_at_a_time_and_dies_keep_state(tmp_path):
+def test_jobs_hold_the_ssd_one_at_a_time(tmp_path):
     w = TraceWriter(tmp_path / "t.jsonl")
     w.ev(0, "epoch.begin", epoch=1)
     one_job(w, 0, "read", submit=0, start=0, ios=[(0, PAGE)], batch_t0=1, batch_t1=2, end=2)
@@ -115,19 +116,71 @@ def test_jobs_hold_the_ssd_one_at_a_time_and_dies_keep_state(tmp_path):
     w.ev(10, "gds.wait_end", job=1)
     res = run(w.save())
     # different dies, but job 1 waits for job 0 to release the SSD
-    assert res["replay_wait_ns"] == 2 * R
+    assert res["ssd_wait_ns"] == 2 * R
 
 
 def test_write_uses_program_latency_and_pre(tmp_path):
     w = TraceWriter(tmp_path / "t.jsonl")
     w.ev(0, "epoch.begin", epoch=1)
     one_job(w, 0, "write", submit=0, start=1_000, ios_t=4_000, ios=[(0, 128 * 1024)],
-            batch_t0=5_000, batch_t1=9_000, end=9_000)
+            batch_t0=5_000, batch_t1=9_000, end=9_500)
     w.ev(0, "gds.wait_begin", job=0)
     w.ev(10_000, "gds.wait_end", job=0)
     res = run(w.save())
-    # ready = 1 us, enq = ready + pre (3 us) = 4 us, 8 dies in parallel: + 200 us
-    assert res["replay_wait_ns"] == 4_000 + W
+    # ready = 1 us, enq = ready + pre (3 us) = 4 us, 8 dies in parallel: + 200 us.
+    # batch_done -> job_end (cuFileBatchIODestroy) is cuFile time: not added.
+    assert res["ssd_wait_ns"] == 4_000 + W
+
+
+def test_read_tail_copy_counts_but_cufile_destroy_does_not(tmp_path):
+    w = TraceWriter(tmp_path / "t.jsonl")
+    w.ev(0, "epoch.begin", epoch=1)
+    w.ev(0, "gds.submit", job=0, op="read")
+    w.ev(0, "gds.job_start", job=0, ready_wait_ns=0)
+    w.ev(1, "gds.batch_submit", job=0, batch=0, first_io=0, n=1)
+    w.ev(2, "gds.io_done", job=0, batch=0, io=0, dev_off=0, bytes=PAGE, ok=1)
+    w.ev(10, "gds.batch_done", job=0, batch=0, done=1)
+    w.ev(5_010, "gds.tail_copy", job=0, n=1)        # 5 us of (slow) Destroy before it
+    w.ev(7_010, "gds.job_end", job=0, ok=1)         # tail copy: 2 us
+    w.ev(0, "gds.wait_begin", job=0)
+    w.ev(8_000, "gds.wait_end", job=0)
+    res = run(w.save())
+    assert res["ssd_wait_ns"] == R + 2_000
+
+
+def test_batched_waits_for_each_batch(tmp_path):
+    # batch 0 on die 0, batch 1 on die 1: in parallel all at once, serial when batched
+    w = TraceWriter(tmp_path / "t.jsonl")
+    w.ev(0, "epoch.begin", epoch=1)
+    w.ev(0, "gds.submit", job=0, op="read")
+    w.ev(0, "gds.job_start", job=0, ready_wait_ns=0)
+    for b, off in ((0, 0), (1, PAGE)):
+        w.ev(10 * b + 1, "gds.batch_submit", job=0, batch=b, first_io=b, n=1)
+        w.ev(10 * b + 2, "gds.io_done", job=0, batch=b, io=b, dev_off=off, bytes=PAGE, ok=1)
+        w.ev(10 * b + 3, "gds.batch_done", job=0, batch=b, done=1)
+    w.ev(13, "gds.job_end", job=0, ok=1)
+    w.ev(0, "gds.wait_begin", job=0)
+    w.ev(20, "gds.wait_end", job=0)
+    path = w.save()
+    jobs, caller = rt.load_trace(path)
+    allin = rt.replay(jobs, caller, rt.Params())
+    base = rt.replay(jobs, caller, rt.Params(), batched=True)   # same jobs, replayed again
+    assert allin["ssd_wait_ns"] == R
+    assert base["ssd_wait_ns"] == 2 * R
+    assert allin["ssd_wait_by_op"] == {"read": R}
+    assert allin["compute_ns"] == base["compute_ns"]
+
+
+def test_die_balance_counts_repeated_pages_and_busiest_die():
+    job = rt.Job(0, op="read")
+    job.batch(0).ios = [rt.Io(0, 0, 4096), rt.Io(1, 8192, 4096),   # same page 0 twice
+                        rt.Io(2, 64 * PAGE, PAGE)]                    # page 64: also die 0
+    rt.derive({0: job})
+    b = rt.die_balance({0: job}, rt.Params())["read"]
+    assert (b["jobs"], b["page_ops"], b["distinct_pages"]) == (1, 3, 2)
+    assert b["busiest_die_ns"] == 3 * R      # all three ops on die 0
+    assert b["spread_ns"] == R               # 3 ops over 64 dies: one round
+    assert b["distinct_spread_ns"] == R
 
 
 def test_io_order_restored_from_completion_order():
@@ -148,7 +201,8 @@ def test_mdts_split_keeps_pages():
 def test_orphan_wait(tmp_path):
     w = TraceWriter(tmp_path / "t.jsonl")
     w.ev(0, "epoch.begin", epoch=1)
-    w.ev(100, "gds.wait_begin", job=7)    # submitted in an earlier epoch
+    w.ev(100, "gds.submit", job=1, op="read")    # makes it a --gds 1 trace
+    w.ev(100, "gds.wait_begin", job=7)           # job 7: submitted in an earlier epoch
     w.ev(600, "gds.wait_end", job=7)
     w.ev(1_000, "epoch.end", epoch=1)
     path = w.save()
@@ -156,23 +210,19 @@ def test_orphan_wait(tmp_path):
         run(path)
     res = run(path, allow_orphans=True)
     assert res["orphan_waits"] == 1
-    assert res["replay_wait_ns"] == 500
-    assert res["replay_epoch_ns"] == 1_000
+    assert res["ssd_wait_ns"] == 0               # counted as complete, measured wait dropped
+    assert res["epoch_ns"] == 1_000 - 500
 
 
-def test_check_batches_and_submit_cost():
-    job = rt.Job(0, op="read")
-    b0, b1 = job.batch(0), job.batch(1)
-    b0.t0, b0.t1 = 0, 100_000
-    b0.ios = [rt.Io(0, 0, 128 * 1024)]                  # predicted 40 us
-    b1.t0, b1.t1 = 102_000, 202_000                     # gap 2 us for 2 I/Os
-    b1.ios = [rt.Io(1, 0, PAGE), rt.Io(2, 64 * PAGE, PAGE)]   # same die: predicted 80 us
-    rt.derive({0: job})
-    chk = rt.check_batches({0: job}, rt.Params())
-    assert chk["read"]["batches"] == 2
-    assert chk["read"]["predicted_ns"] == R + 2 * R
-    assert chk["read"]["measured_ns"] == 200_000
-    assert chk["c_sub_median_ns"] == 1_000
+def test_gds0_trace_is_rejected_with_a_clear_message(tmp_path, capsys):
+    # --gds 0 logs only the shared waits: no submit, no I/O events
+    w = TraceWriter(tmp_path / "t.jsonl")
+    w.ev(0, "epoch.begin", epoch=1)
+    w.ev(100, "gds.wait_begin", job=0)
+    w.ev(600, "gds.wait_end", job=0)
+    w.ev(1_000, "epoch.end", epoch=1)
+    assert rt.main([w.save()]) == 1
+    assert "--gds 1" in capsys.readouterr().err
 
 
 def test_cli_json(tmp_path, capsys):
@@ -182,7 +232,8 @@ def test_cli_json(tmp_path, capsys):
     w.ev(0, "gds.wait_begin", job=0)
     w.ev(10, "gds.wait_end", job=0)
     w.ev(20, "epoch.end", epoch=1)
-    assert rt.main([w.save(), "--json", "--check-batches"]) == 0
+    assert rt.main([w.save(), "--json"]) == 0
     out = json.loads(capsys.readouterr().out)
-    assert out["replay_wait_ns"] == R
-    assert out["check_batches"]["read"]["batches"] == 1
+    assert out["ssd_wait_ns"] == R
+    assert out["batched"]["ssd_wait_ns"] == R
+    assert out["die_balance"]["read"]["page_ops"] == 1

@@ -3,15 +3,28 @@
 
     python scripts/replay_trace.py time_breakdown_trace_epoch1.jsonl
 
-The caller's timeline is kept as measured. Every GDS wait is replaced by the
-time the die model needs for the job, with all I/Os of a job submitted at once
-(no 128-I/O batch barrier). Jobs still hold the SSD one at a time, as with
-the global cuFile batch lock.
+Estimates the epoch as if GDS ran at device speed. No measured I/O time is
+used: GDS on FEMU is far slower than real hardware, so every GDS wait in the
+trace is replaced by the time the die model needs for the job. Only timings
+that do not involve cuFile are taken from the trace:
+    - the caller's compute / CPU time between its SSD calls
+    - per job: thread spawn + wait for the GPU to reach the job (ready_delay),
+      for writes the I/O list build + padded-tail prep (pre), for reads with a
+      padded tail the scratch -> dst copy (post)
 
 Die model: default FEMU black-box timing. One timeline per LUN, read 40 us /
 program 200 us per page, no channel or PCIe cost, no erases (the host FTL has
 no GC). A device byte offset maps to a die exactly like the host FTL
-(page index = dev_off // PAGE, channel first, then LUN).
+(page index = dev_off // PAGE, channel first, then LUN). Jobs hold the SSD one
+at a time, as with the global cuFile batch lock.
+
+Two submission modes are replayed on the same model:
+    batched      the trace's own batches (<= 128 I/Os), each after the last
+                 one finished: the current code
+    all-at-once  every I/O of a job submitted together, at most Q in flight
+The die-balance section shows where the die-model time comes from: page ops vs
+distinct pages (I/Os touching the same page again), and the busiest die vs the
+same ops spread evenly over all dies (the headroom for placement).
 
 Options:
     --q 1023               per-queue NVMe depth (I/Os in flight)
@@ -21,11 +34,8 @@ Options:
     --write-lat-ns 200000  page program latency
     --page 16384 --nch 8 --nlun 8 --pages-per-block 512 --blocks 1024
                            flash geometry (must match FEMU and the host FTL)
-    --check-batches        also compare the die model with the measured batch
-                           times of this (batched) trace, and estimate the
-                           submission cost per I/O from the gaps between batches
-    --allow-orphan-waits   a wait on a job submitted before this epoch uses its
-                           measured time instead of stopping with an error
+    --allow-orphan-waits   a wait on a job submitted before this epoch counts
+                           as already complete, instead of stopping with an error
     --json                 print the result as one JSON object
 
 Python 3.8+, standard library only.
@@ -36,7 +46,6 @@ from __future__ import annotations
 import argparse
 import heapq
 import json
-import statistics
 import sys
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
@@ -89,8 +98,6 @@ class Io:
 
 @dataclass
 class Batch:
-    t0: Optional[int] = None     # gds.batch_submit
-    t1: Optional[int] = None     # gds.batch_done
     ios: List[Io] = field(default_factory=list)
 
 
@@ -101,9 +108,10 @@ class Job:
     submit_t: Optional[int] = None
     start_t: Optional[int] = None
     ios_t: Optional[int] = None
+    tail_t: Optional[int] = None
     end_t: Optional[int] = None
     batches: Dict[int, Batch] = field(default_factory=dict)
-    # derived
+    # derived (no cuFile time in any of them)
     ready_delay: float = 0.0
     pre: float = 0.0
     post: float = 0.0
@@ -158,12 +166,10 @@ def load_trace(path: str) -> Tuple[Dict[int, Job], List[CallerEvent]]:
                     job.start_t = t
                 elif ev == "gds.ios":
                     job.ios_t = t
-                elif ev == "gds.batch_submit":
-                    job.batch(a["batch"]).t0 = t
                 elif ev == "gds.io_done":
                     job.batch(a["batch"]).ios.append(Io(a["io"], a["dev_off"], a["bytes"]))
-                elif ev == "gds.batch_done":
-                    job.batch(a["batch"]).t1 = t
+                elif ev == "gds.tail_copy":
+                    job.tail_t = t
                 elif ev == "gds.job_end":
                     job.end_t = t
                 if ev in CALLER_GDS:
@@ -176,7 +182,7 @@ def load_trace(path: str) -> Tuple[Dict[int, Job], List[CallerEvent]]:
 
 
 def derive(jobs: Dict[int, Job]) -> None:
-    """Per-job overheads measured from the worker events."""
+    """Per-job worker overheads that do not involve cuFile."""
     for job in jobs.values():
         op = job.op or "read"
         for b in job.batches.values():
@@ -185,14 +191,10 @@ def derive(jobs: Dict[int, Job]) -> None:
         if job.submit_t is not None and job.start_t is not None:
             job.ready_delay = max(0, job.start_t - job.submit_t)   # thread spawn + GPU ready wait
         if op == "write" and job.ios_t is not None and job.start_t is not None:
-            job.pre = max(0, job.ios_t - job.start_t)               # I/O list build + tail sync
-        last = None
-        if job.batches:
-            last = job.batches[max(job.batches)].t1
-        if last is None:
-            last = job.ios_t if job.ios_t is not None else job.start_t
-        if job.end_t is not None and last is not None:
-            job.post = max(0, job.end_t - last)                     # read tail_copy, after lock
+            job.pre = max(0, job.ios_t - job.start_t)               # I/O list build + tail prep
+        if job.tail_t is not None and job.end_t is not None:
+            # read tail copy only: gds.tail_copy comes after cuFileBatchIODestroy
+            job.post = max(0, job.end_t - job.tail_t)
         job.setup = 0.0
 
 
@@ -218,17 +220,23 @@ def split_to_mdts(ios: List[Io], mdts: int) -> List[Io]:
     return out
 
 
-def all_ios(job: Job, p: Params) -> List[Io]:
-    ios: List[Io] = []
+def batch_ios(job: Job, p: Params) -> List[List[Io]]:
+    """The job's I/Os per recorded batch, in submission order."""
+    out: List[List[Io]] = []
     for b in sorted(job.batches):
-        ios += sorted(job.batches[b].ios, key=lambda io: io.io)   # io_done is completion order
-    for io in ios:
-        if io.dev_off < 0 or io.dev_off + io.bytes > p.capacity:
-            raise ValueError(
-                f"job {job.id}: I/O at dev_off={io.dev_off} ({io.bytes} B) is outside the "
-                f"device ({p.capacity} B); check --page/--nch/--nlun/--pages-per-block/--blocks"
-            )
-    return split_to_mdts(ios, p.mdts)
+        ios = sorted(job.batches[b].ios, key=lambda io: io.io)   # io_done is completion order
+        for io in ios:
+            if io.dev_off < 0 or io.dev_off + io.bytes > p.capacity:
+                raise ValueError(
+                    f"job {job.id}: I/O at dev_off={io.dev_off} ({io.bytes} B) is outside the "
+                    f"device ({p.capacity} B); check --page/--nch/--nlun/--pages-per-block/--blocks"
+                )
+        out.append(split_to_mdts(ios, p.mdts))
+    return out
+
+
+def all_ios(job: Job, p: Params) -> List[Io]:
+    return [io for ios in batch_ios(job, p) for io in ios]
 
 
 class DieModel:
@@ -269,9 +277,10 @@ class OrphanWait(RuntimeError):
 
 
 class Simulator:
-    def __init__(self, jobs: Dict[int, Job], p: Params):
+    def __init__(self, jobs: Dict[int, Job], p: Params, batched: bool = False):
         self.jobs = jobs
         self.p = p
+        self.batched = batched               # the trace's own batches, one at a time
         self.dies = DieModel(p)
         self.lock_free_at = 0.0
         self.pending: List[Tuple[float, int]] = []   # (enq, job id)
@@ -286,7 +295,12 @@ class Simulator:
         enq, jid = heapq.heappop(self.pending)
         job = self.jobs[jid]
         start = max(enq, self.lock_free_at)
-        t = self.dies.run(all_ios(job, self.p), start + job.setup, self.p.q, self.p.c_sub_ns)
+        if self.batched:
+            t = start + job.setup
+            for ios in batch_ios(job, self.p):   # next batch only after this one is done
+                t = self.dies.run(ios, t, self.p.q, self.p.c_sub_ns)
+        else:
+            t = self.dies.run(all_ios(job, self.p), start + job.setup, self.p.q, self.p.c_sub_ns)
         self.lock_free_at = t
         job.end = t + job.post
         job.complete = True
@@ -304,26 +318,23 @@ class Simulator:
 
 
 def replay(jobs: Dict[int, Job], caller: List[CallerEvent], p: Params,
-           allow_orphans: bool = False) -> dict:
-    sim = Simulator(jobs, p)
+           allow_orphans: bool = False, batched: bool = False) -> dict:
+    for j in jobs.values():                     # replay state, so replay() can run again
+        j.submitted = j.complete = False
+        j.ready = j.enq = j.end = 0.0
+    sim = Simulator(jobs, p, batched=batched)
     time = 0.0
     exposed = 0.0
+    exposed_op: Dict[str, float] = {}
     in_wait = False
     prev_t: Optional[int] = None
-    wait_begin_t: Optional[int] = None
-    orphan = False
-    measured_wait = 0.0
     n_waits = n_orphans = n_overlap = 0
-    first_t = caller[0][1] if caller else 0
-    last_t = first_t
-    epoch_begin = epoch_end = None
     replay_epoch: Optional[float] = None
 
     for _seq, t, ev, jid in caller:
         if not in_wait and prev_t is not None:
             time += t - prev_t                  # caller not blocked: compute / CPU, as measured
-        prev_t = t                              # at wait_end this drops the real wait
-        last_t = t
+        prev_t = t                              # at wait_end this drops the measured wait
 
         if ev == "gds.submit":
             sim.advance(time)
@@ -334,8 +345,9 @@ def replay(jobs: Dict[int, Job], caller: List[CallerEvent], p: Params,
                 n_overlap += 1
             n_waits += 1
             in_wait = True
-            wait_begin_t = t
             job = jobs[jid]
+            op = job.op or "other"
+            exposed_op.setdefault(op, 0.0)
             if not job.submitted:
                 if not allow_orphans:
                     raise OrphanWait(
@@ -343,33 +355,21 @@ def replay(jobs: Dict[int, Job], caller: List[CallerEvent], p: Params,
                         "(submitted in an earlier epoch?). Use an epoch-1 trace or "
                         "--allow-orphan-waits."
                     )
-                orphan = True
-                n_orphans += 1
+                n_orphans += 1                  # counted as already complete: no stall
             else:
                 end = sim.finish(job)
-                exposed += max(0.0, end - time)
+                stall = max(0.0, end - time)
+                exposed += stall
+                exposed_op[op] += stall
                 time = max(time, end)
 
         elif ev == "gds.wait_end":
-            if wait_begin_t is not None:
-                measured_wait += t - wait_begin_t
-                if orphan:                      # no model for it: keep the measured wait
-                    time += t - wait_begin_t
-                    exposed += t - wait_begin_t
-            orphan = False
-            wait_begin_t = None
             in_wait = False
 
-        elif ev == "epoch.begin":
-            epoch_begin = t
         elif ev == "epoch.end":
-            epoch_end = t
             replay_epoch = time
 
-    if epoch_begin is None:
-        epoch_begin = first_t
-    if epoch_end is None:
-        epoch_end = last_t
+    if replay_epoch is None:
         replay_epoch = time
 
     n_ios = sum(len(b.ios) for j in jobs.values() for b in j.batches.values())
@@ -383,54 +383,54 @@ def replay(jobs: Dict[int, Job], caller: List[CallerEvent], p: Params,
         "waits": n_waits,
         "orphan_waits": n_orphans,
         "overlapping_waits": n_overlap,
-        "measured_wait_ns": measured_wait,
-        "replay_wait_ns": exposed,
-        "measured_epoch_ns": float(epoch_end - epoch_begin),
-        "replay_epoch_ns": float(replay_epoch or 0.0),
+        "ssd_wait_ns": exposed,
+        "ssd_wait_by_op": exposed_op,
+        "compute_ns": replay_epoch - exposed,   # caller time outside waits, from the trace
+        "epoch_ns": replay_epoch,
     }
 
 
 # ---------------------------------------------------------------------------
-# --check-batches: die model vs measured batch times (one-time calibration)
+# Die balance: where the die-model time comes from
 # ---------------------------------------------------------------------------
 
-def check_batches(jobs: Dict[int, Job], p: Params) -> dict:
-    """Each recorded batch on idle dies, all its I/Os at once (what the
-    current batched code does), against the measured batch_done - batch_submit.
-    Also the host submission cost per I/O from the gaps between batches."""
+def die_balance(jobs: Dict[int, Job], p: Params) -> dict:
+    """Per job, all its I/Os at once on idle dies, summed over jobs.
+
+    page_ops       page reads/programs charged (an I/O that touches a page
+                   costs one op, even if another I/O of the job touched it too)
+    distinct_pages different pages per job
+    busiest_die_ns LAT x ops on the job's busiest die  (what all-at-once costs)
+    spread_ns      LAT x ceil(page_ops / dies)         (perfectly spread ops)
+    distinct_spread_ns LAT x ceil(distinct_pages / dies) (spread, each page once)
+    """
     out = {}
-    ratios: List[float] = []
-    per_io_gap: List[float] = []
+    nd = p.ndies
     for op in ("read", "write"):
-        meas = pred = 0.0
-        n = 0
+        n_jobs = ops_total = distinct_total = 0
+        busiest = spread = dspread = 0.0
+        lat = p.lat(op)
         for job in jobs.values():
-            if (job.op or "read") != op:
+            if (job.op or "read") != op or not job.batches:
                 continue
-            for b in job.batches.values():
-                if b.t0 is None or b.t1 is None or not b.ios:
-                    continue
-                load = [0] * p.ndies
-                for io in b.ios:
-                    for pg in pages(io, p.page):
-                        load[die(pg, p)] += 1
-                pr = p.lat(op) * max(load)
-                me = b.t1 - b.t0
-                meas += me
-                pred += pr
-                n += 1
-                if pr > 0:
-                    ratios.append(me / pr)
-        out[op] = {"batches": n, "measured_ns": meas, "predicted_ns": pred}
-    for job in jobs.values():
-        keys = sorted(job.batches)
-        for k0, k1 in zip(keys, keys[1:]):
-            b0, b1 = job.batches[k0], job.batches[k1]
-            if b0.t1 is not None and b1.t0 is not None and b1.ios:
-                per_io_gap.append((b1.t0 - b0.t1) / len(b1.ios))
-    out["median_measured_over_predicted"] = statistics.median(ratios) if ratios else None
-    out["c_sub_median_ns"] = statistics.median(per_io_gap) if per_io_gap else None
-    out["gaps"] = len(per_io_gap)
+            load = [0] * nd
+            seen = set()
+            n_ops = 0
+            for io in all_ios(job, p):
+                for pg in pages(io, p.page):
+                    load[die(pg, p)] += 1
+                    seen.add(pg)
+                    n_ops += 1
+            if not n_ops:
+                continue
+            n_jobs += 1
+            ops_total += n_ops
+            distinct_total += len(seen)
+            busiest += lat * max(load)
+            spread += lat * -(-n_ops // nd)
+            dspread += lat * -(-len(seen) // nd)
+        out[op] = {"jobs": n_jobs, "page_ops": ops_total, "distinct_pages": distinct_total,
+                   "busiest_die_ns": busiest, "spread_ns": spread, "distinct_spread_ns": dspread}
     return out
 
 
@@ -463,7 +463,6 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--nlun", type=int, default=8)
     ap.add_argument("--pages-per-block", type=int, default=512)
     ap.add_argument("--blocks", type=int, default=1024)
-    ap.add_argument("--check-batches", action="store_true")
     ap.add_argument("--allow-orphan-waits", action="store_true")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
@@ -472,21 +471,26 @@ def main(argv: Optional[List[str]] = None) -> int:
                write_lat_ns=a.write_lat_ns, page=a.page, nch=a.nch, nlun=a.nlun,
                pages_per_block=a.pages_per_block, blocks=a.blocks)
     jobs, caller = load_trace(a.path)
-    if not jobs:
-        print("no gds.* events in this trace (recorded without --io_mode ours --gds 1?)",
+    if not any(j.submit_t is not None for j in jobs.values()):
+        # --gds 0 (NVMe passthrough) shares the wait function, so its traces
+        # have gds.wait_begin / gds.wait_end but no submit or I/O events.
+        print("error: this trace has no gds.submit / gds.io_done events, so there are no SSD "
+              "I/Os to replay. It was recorded without --io_mode ours --gds 1 (with --gds 0 "
+              "only the waits are logged). Record it again with --io_mode ours --gds 1 --trace.",
               file=sys.stderr)
         return 1
     try:
         res = replay(jobs, caller, p, allow_orphans=a.allow_orphan_waits)
+        base = replay(jobs, caller, p, allow_orphans=a.allow_orphan_waits, batched=True)
     except OrphanWait as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
-    chk = check_batches(jobs, p) if a.check_batches else None
+    bal = die_balance(jobs, p)
 
     if a.json:
+        res["batched"] = {k: base[k] for k in ("ssd_wait_ns", "ssd_wait_by_op", "epoch_ns")}
+        res["die_balance"] = bal
         res["params"] = vars(a)
-        if chk is not None:
-            res["check_batches"] = chk
         print(json.dumps(res))
         return 0
 
@@ -497,27 +501,31 @@ def main(argv: Optional[List[str]] = None) -> int:
           f"read={fmt_t(p.read_lat_ns)} write={fmt_t(p.write_lat_ns)} "
           f"dies={p.nch}x{p.nlun} page={p.page // 1024} KiB")
     print()
-    print(f"{'':22}{'measured':>14}{'replay':>14}")
-    print(f"{'SSD wait (exposed)':22}{fmt_t(res['measured_wait_ns']):>14}{fmt_t(res['replay_wait_ns']):>14}")
-    print(f"{'epoch time':22}{fmt_t(res['measured_epoch_ns']):>14}{fmt_t(res['replay_epoch_ns']):>14}")
+    print(f"{'':24}{'batched':>14}{'all-at-once':>14}")
+    print(f"{'SSD wait (exposed)':24}{fmt_t(base['ssd_wait_ns']):>14}{fmt_t(res['ssd_wait_ns']):>14}")
+    for op in ("read", "write", "other"):
+        if op in res["ssd_wait_by_op"]:
+            print(f"{'  ' + op:24}{fmt_t(base['ssd_wait_by_op'].get(op, 0.0)):>14}"
+                  f"{fmt_t(res['ssd_wait_by_op'].get(op, 0.0)):>14}")
+    print(f"{'compute (from trace)':24}{fmt_t(base['compute_ns']):>14}{fmt_t(res['compute_ns']):>14}")
+    print(f"{'epoch time':24}{fmt_t(base['epoch_ns']):>14}{fmt_t(res['epoch_ns']):>14}")
+    if base["ssd_wait_ns"] > 0:
+        print(f"  all-at-once SSD wait = {res['ssd_wait_ns'] / base['ssd_wait_ns']:.0%} of batched")
+
+    print("\ndie balance (per job, all I/Os at once on idle dies, summed over jobs)")
+    for op in ("read", "write"):
+        b = bal[op]
+        if b["jobs"]:
+            print(f"  {op:5} {b['jobs']:6} jobs   page ops {b['page_ops']} "
+                  f"({b['distinct_pages']} distinct, {b['page_ops'] / b['distinct_pages']:.2f}x)")
+            print(f"  {'':5} busiest die {fmt_t(b['busiest_die_ns']):>12}   "
+                  f"ops spread evenly {fmt_t(b['spread_ns']):>12}   "
+                  f"distinct pages spread evenly {fmt_t(b['distinct_spread_ns']):>12}")
     if res["orphan_waits"]:
-        print(f"\nnote: {res['orphan_waits']} wait(s) on jobs from an earlier epoch used their measured time")
+        print(f"\nnote: {res['orphan_waits']} wait(s) on jobs from an earlier epoch counted as complete")
     if res["overlapping_waits"]:
         print(f"\nwarning: {res['overlapping_waits']} wait(s) began inside another wait "
               "(two caller threads waiting at once); the single caller clock does not model that")
-
-    if chk is not None:
-        print("\n--check-batches (each recorded batch on idle dies vs measured batch time)")
-        for op in ("read", "write"):
-            c = chk[op]
-            if c["batches"]:
-                share = c["predicted_ns"] / c["measured_ns"] if c["measured_ns"] else 0.0
-                print(f"  {op:5} {c['batches']:6} batches   measured {fmt_t(c['measured_ns']):>12}"
-                      f"   die model {fmt_t(c['predicted_ns']):>12}   (model = {share:.0%} of measured)")
-        r = chk["median_measured_over_predicted"]
-        if r is not None:
-            print(f"  median measured/predicted per batch: {r:.2f}")
-        print(f"  submit cost per I/O (median of {chk['gaps']} gaps): {fmt_t(chk['c_sub_median_ns'])}")
     return 0
 
 
