@@ -15,13 +15,10 @@ that do not involve cuFile are taken from the trace:
 Die model: default FEMU black-box timing. One timeline per LUN, read 40 us /
 program 200 us per page, no channel or PCIe cost, no erases (the host FTL has
 no GC). A device byte offset maps to a die exactly like the host FTL
-(page index = dev_off // PAGE, channel first, then LUN). Jobs hold the SSD one
-at a time, as with the global cuFile batch lock.
+(page index = dev_off // PAGE, channel first, then LUN). All I/Os of a job are
+submitted at once (at most Q in flight); jobs hold the SSD one at a time, as
+with the global cuFile batch lock.
 
-Two submission modes are replayed on the same model:
-    batched      the trace's own batches (<= 128 I/Os), each after the last
-                 one finished: the current code
-    all-at-once  every I/O of a job submitted together, at most Q in flight
 The die-balance section shows where the die-model time comes from: page ops vs
 distinct pages (I/Os touching the same page again), and the busiest die vs the
 same ops spread evenly over all dies (the headroom for placement).
@@ -220,23 +217,18 @@ def split_to_mdts(ios: List[Io], mdts: int) -> List[Io]:
     return out
 
 
-def batch_ios(job: Job, p: Params) -> List[List[Io]]:
-    """The job's I/Os per recorded batch, in submission order."""
-    out: List[List[Io]] = []
-    for b in sorted(job.batches):
-        ios = sorted(job.batches[b].ios, key=lambda io: io.io)   # io_done is completion order
-        for io in ios:
-            if io.dev_off < 0 or io.dev_off + io.bytes > p.capacity:
-                raise ValueError(
-                    f"job {job.id}: I/O at dev_off={io.dev_off} ({io.bytes} B) is outside the "
-                    f"device ({p.capacity} B); check --page/--nch/--nlun/--pages-per-block/--blocks"
-                )
-        out.append(split_to_mdts(ios, p.mdts))
-    return out
-
-
 def all_ios(job: Job, p: Params) -> List[Io]:
-    return [io for ios in batch_ios(job, p) for io in ios]
+    """All I/Os of the job in submission order."""
+    ios: List[Io] = []
+    for b in sorted(job.batches):
+        ios += sorted(job.batches[b].ios, key=lambda io: io.io)   # io_done is completion order
+    for io in ios:
+        if io.dev_off < 0 or io.dev_off + io.bytes > p.capacity:
+            raise ValueError(
+                f"job {job.id}: I/O at dev_off={io.dev_off} ({io.bytes} B) is outside the "
+                f"device ({p.capacity} B); check --page/--nch/--nlun/--pages-per-block/--blocks"
+            )
+    return split_to_mdts(ios, p.mdts)
 
 
 class DieModel:
@@ -277,10 +269,9 @@ class OrphanWait(RuntimeError):
 
 
 class Simulator:
-    def __init__(self, jobs: Dict[int, Job], p: Params, batched: bool = False):
+    def __init__(self, jobs: Dict[int, Job], p: Params):
         self.jobs = jobs
         self.p = p
-        self.batched = batched               # the trace's own batches, one at a time
         self.dies = DieModel(p)
         self.lock_free_at = 0.0
         self.pending: List[Tuple[float, int]] = []   # (enq, job id)
@@ -295,12 +286,7 @@ class Simulator:
         enq, jid = heapq.heappop(self.pending)
         job = self.jobs[jid]
         start = max(enq, self.lock_free_at)
-        if self.batched:
-            t = start + job.setup
-            for ios in batch_ios(job, self.p):   # next batch only after this one is done
-                t = self.dies.run(ios, t, self.p.q, self.p.c_sub_ns)
-        else:
-            t = self.dies.run(all_ios(job, self.p), start + job.setup, self.p.q, self.p.c_sub_ns)
+        t = self.dies.run(all_ios(job, self.p), start + job.setup, self.p.q, self.p.c_sub_ns)
         self.lock_free_at = t
         job.end = t + job.post
         job.complete = True
@@ -318,11 +304,11 @@ class Simulator:
 
 
 def replay(jobs: Dict[int, Job], caller: List[CallerEvent], p: Params,
-           allow_orphans: bool = False, batched: bool = False) -> dict:
+           allow_orphans: bool = False) -> dict:
     for j in jobs.values():                     # replay state, so replay() can run again
         j.submitted = j.complete = False
         j.ready = j.enq = j.end = 0.0
-    sim = Simulator(jobs, p, batched=batched)
+    sim = Simulator(jobs, p)
     time = 0.0
     exposed = 0.0
     exposed_op: Dict[str, float] = {}
@@ -481,14 +467,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 1
     try:
         res = replay(jobs, caller, p, allow_orphans=a.allow_orphan_waits)
-        base = replay(jobs, caller, p, allow_orphans=a.allow_orphan_waits, batched=True)
     except OrphanWait as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
     bal = die_balance(jobs, p)
 
     if a.json:
-        res["batched"] = {k: base[k] for k in ("ssd_wait_ns", "ssd_wait_by_op", "epoch_ns")}
         res["die_balance"] = bal
         res["params"] = vars(a)
         print(json.dumps(res))
@@ -501,16 +485,12 @@ def main(argv: Optional[List[str]] = None) -> int:
           f"read={fmt_t(p.read_lat_ns)} write={fmt_t(p.write_lat_ns)} "
           f"dies={p.nch}x{p.nlun} page={p.page // 1024} KiB")
     print()
-    print(f"{'':24}{'batched':>14}{'all-at-once':>14}")
-    print(f"{'SSD wait (exposed)':24}{fmt_t(base['ssd_wait_ns']):>14}{fmt_t(res['ssd_wait_ns']):>14}")
+    print(f"{'SSD wait (exposed)':24}{fmt_t(res['ssd_wait_ns']):>14}")
     for op in ("read", "write", "other"):
         if op in res["ssd_wait_by_op"]:
-            print(f"{'  ' + op:24}{fmt_t(base['ssd_wait_by_op'].get(op, 0.0)):>14}"
-                  f"{fmt_t(res['ssd_wait_by_op'].get(op, 0.0)):>14}")
-    print(f"{'compute (from trace)':24}{fmt_t(base['compute_ns']):>14}{fmt_t(res['compute_ns']):>14}")
-    print(f"{'epoch time':24}{fmt_t(base['epoch_ns']):>14}{fmt_t(res['epoch_ns']):>14}")
-    if base["ssd_wait_ns"] > 0:
-        print(f"  all-at-once SSD wait = {res['ssd_wait_ns'] / base['ssd_wait_ns']:.0%} of batched")
+            print(f"{'  ' + op:24}{fmt_t(res['ssd_wait_by_op'][op]):>14}")
+    print(f"{'compute (from trace)':24}{fmt_t(res['compute_ns']):>14}")
+    print(f"{'epoch time':24}{fmt_t(res['epoch_ns']):>14}")
 
     print("\ndie balance (per job, all I/Os at once on idle dies, summed over jobs)")
     for op in ("read", "write"):

@@ -52,8 +52,7 @@ def one_job(w, job, op, submit, start, ios, batch_t0, batch_t1, end, ios_t=None)
 def run(path, **kw):
     jobs, caller = rt.load_trace(path)
     allow = kw.pop("allow_orphans", False)
-    batched = kw.pop("batched", False)
-    return rt.replay(jobs, caller, rt.Params(**kw), allow_orphans=allow, batched=batched)
+    return rt.replay(jobs, caller, rt.Params(**kw), allow_orphans=allow)
 
 
 def test_measured_wait_is_replaced_by_die_time(tmp_path):
@@ -148,29 +147,6 @@ def test_read_tail_copy_counts_but_cufile_destroy_does_not(tmp_path):
     assert res["ssd_wait_ns"] == R + 2_000
 
 
-def test_batched_waits_for_each_batch(tmp_path):
-    # batch 0 on die 0, batch 1 on die 1: in parallel all at once, serial when batched
-    w = TraceWriter(tmp_path / "t.jsonl")
-    w.ev(0, "epoch.begin", epoch=1)
-    w.ev(0, "gds.submit", job=0, op="read")
-    w.ev(0, "gds.job_start", job=0, ready_wait_ns=0)
-    for b, off in ((0, 0), (1, PAGE)):
-        w.ev(10 * b + 1, "gds.batch_submit", job=0, batch=b, first_io=b, n=1)
-        w.ev(10 * b + 2, "gds.io_done", job=0, batch=b, io=b, dev_off=off, bytes=PAGE, ok=1)
-        w.ev(10 * b + 3, "gds.batch_done", job=0, batch=b, done=1)
-    w.ev(13, "gds.job_end", job=0, ok=1)
-    w.ev(0, "gds.wait_begin", job=0)
-    w.ev(20, "gds.wait_end", job=0)
-    path = w.save()
-    jobs, caller = rt.load_trace(path)
-    allin = rt.replay(jobs, caller, rt.Params())
-    base = rt.replay(jobs, caller, rt.Params(), batched=True)   # same jobs, replayed again
-    assert allin["ssd_wait_ns"] == R
-    assert base["ssd_wait_ns"] == 2 * R
-    assert allin["ssd_wait_by_op"] == {"read": R}
-    assert allin["compute_ns"] == base["compute_ns"]
-
-
 def test_die_balance_counts_repeated_pages_and_busiest_die():
     job = rt.Job(0, op="read")
     job.batch(0).ios = [rt.Io(0, 0, 4096), rt.Io(1, 8192, 4096),   # same page 0 twice
@@ -235,5 +211,4 @@ def test_cli_json(tmp_path, capsys):
     assert rt.main([w.save(), "--json"]) == 0
     out = json.loads(capsys.readouterr().out)
     assert out["ssd_wait_ns"] == R
-    assert out["batched"]["ssd_wait_ns"] == R
     assert out["die_balance"]["read"]["page_ops"] == 1
