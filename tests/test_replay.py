@@ -201,6 +201,25 @@ def test_gds0_trace_is_rejected_with_a_clear_message(tmp_path, capsys):
     assert "--gds 1" in capsys.readouterr().err
 
 
+def test_compute_breakdown_by_timer_and_phase(tmp_path):
+    w = TraceWriter(tmp_path / "t.jsonl")
+    w.ev(0, "epoch.begin", epoch=1)
+    w.ev(0, "phase", phase="forward")
+    w.ev(0, "begin", key="A")
+    w.ev(10, "begin", key="B")
+    w.ev(15, "gds.io_done", job=0, batch=0, io=0, dev_off=0, bytes=PAGE, ok=1)  # worker: ignored
+    w.ev(30, "end", key="B")
+    w.ev(40, "gds.wait_begin", job=0)
+    w.ev(100, "gds.wait_end", job=0)          # 60 ns inside the wait: not compute
+    w.ev(120, "end", key="A")
+    w.ev(120, "phase", phase="backward")
+    w.ev(150, "epoch.end", epoch=1)
+    c = rt.compute_breakdown(w.save())
+    assert c["total_ns"] == 90
+    assert c["by_timer"] == {"A": 40, "B": 20, "(no timer)": 30}
+    assert c["by_phase"] == {"forward": 60, "backward": 30}
+
+
 def test_cli_json(tmp_path, capsys):
     w = TraceWriter(tmp_path / "t.jsonl")
     w.ev(0, "epoch.begin", epoch=1)

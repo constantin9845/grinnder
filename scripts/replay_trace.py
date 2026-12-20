@@ -33,6 +33,8 @@ Options:
                            flash geometry (must match FEMU and the host FTL)
     --allow-orphan-waits   a wait on a job submitted before this epoch counts
                            as already complete, instead of stopping with an error
+    --compute              split the caller's time outside SSD waits (the
+                           "compute" row) by phase and by breakdown timer
     --json                 print the result as one JSON object
 
 Python 3.8+, standard library only.
@@ -421,6 +423,66 @@ def die_balance(jobs: Dict[int, Job], p: Params) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# --compute: what the caller does outside the SSD waits
+# ---------------------------------------------------------------------------
+
+def compute_breakdown(path: str) -> dict:
+    """Caller time outside gds waits, by phase and by innermost breakdown timer.
+
+    Each stretch between two caller events goes to the innermost timer open
+    on the thread of the event that ends it (else on the thread of the event
+    before), and to the current phase. Exclusive times: they add up to the
+    "compute" row of the replay.
+    """
+    evs = []
+    with open(path) as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            e = json.loads(line)
+            ev = e["ev"]
+            if ev.startswith("gds.") and ev not in ("gds.wait_begin", "gds.wait_end"):
+                continue                     # worker events, and submit (no timer change)
+            a = e.get("args") or {}
+            evs.append((e["seq"], e["t_ns"], e["tid"], ev, a.get("key") or a.get("phase")))
+    evs.sort()
+
+    stacks: Dict[int, List[str]] = {}
+    by_key: Dict[str, float] = {}
+    by_phase: Dict[str, float] = {}
+    phase = "(before first phase)"
+    in_wait = False
+    prev_t: Optional[int] = None
+    prev_tid: Optional[int] = None
+    total = 0.0
+    for _seq, t, tid, ev, arg in evs:
+        if prev_t is not None and not in_wait and t > prev_t:
+            dt = t - prev_t
+            st = stacks.get(tid) or stacks.get(prev_tid) or []
+            key = st[-1] if st else "(no timer)"
+            by_key[key] = by_key.get(key, 0.0) + dt
+            by_phase[phase] = by_phase.get(phase, 0.0) + dt
+            total += dt
+        prev_t, prev_tid = t, tid
+        if ev == "begin":
+            stacks.setdefault(tid, []).append(arg)
+        elif ev == "end":
+            st = stacks.get(tid, [])
+            if arg in st:
+                del st[len(st) - 1 - st[::-1].index(arg)]
+        elif ev == "phase":
+            phase = arg
+        elif ev == "gds.wait_begin":
+            in_wait = True
+        elif ev == "gds.wait_end":
+            in_wait = False
+        elif ev == "epoch.end":
+            break
+    return {"total_ns": total, "by_phase": by_phase, "by_timer": by_key}
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -450,6 +512,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--pages-per-block", type=int, default=512)
     ap.add_argument("--blocks", type=int, default=1024)
     ap.add_argument("--allow-orphan-waits", action="store_true")
+    ap.add_argument("--compute", action="store_true")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
 
@@ -471,9 +534,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"error: {e}", file=sys.stderr)
         return 1
     bal = die_balance(jobs, p)
+    comp = compute_breakdown(a.path) if a.compute else None
 
     if a.json:
         res["die_balance"] = bal
+        if comp is not None:
+            res["compute_breakdown"] = comp
         res["params"] = vars(a)
         print(json.dumps(res))
         return 0
@@ -501,6 +567,15 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"  {'':5} busiest die {fmt_t(b['busiest_die_ns']):>12}   "
                   f"ops spread evenly {fmt_t(b['spread_ns']):>12}   "
                   f"distinct pages spread evenly {fmt_t(b['distinct_spread_ns']):>12}")
+    if comp is not None:
+        tot = comp["total_ns"] or 1.0
+        print(f"\ncompute breakdown (caller time outside SSD waits: {fmt_t(comp['total_ns'])})")
+        print("  by phase:")
+        for k, v in sorted(comp["by_phase"].items(), key=lambda kv: -kv[1]):
+            print(f"    {k:28}{fmt_t(v):>12}{v / tot:8.1%}")
+        print("  by timer (innermost open timer, exclusive; top 20):")
+        for k, v in sorted(comp["by_timer"].items(), key=lambda kv: -kv[1])[:20]:
+            print(f"    {k:28}{fmt_t(v):>12}{v / tot:8.1%}")
     if res["orphan_waits"]:
         print(f"\nnote: {res['orphan_waits']} wait(s) on jobs from an earlier epoch counted as complete")
     if res["overlapping_waits"]:
