@@ -12,7 +12,6 @@ Usage:
 
 import argparse
 import statistics
-import sys
 import time
 
 import torch
@@ -114,14 +113,10 @@ def main():
     parser.add_argument("--grad_dedup", action="store_true",
                         help="Ours only, off by default. Store one gradient row per node: each "
                              "partition adds its gradient rows into the owners' gradient tensors "
-                             "(read-modify-write) instead of writing its own copy. Less SSD "
-                             "space, more small reads/writes. Ignored with --io_mode base.")
+                             "instead of writing its own copy, page by page (read the page if it "
+                             "already holds partial sums, add, write it to a fresh flash page; no "
+                             "page is programmed twice). Ignored with --io_mode base.")
     args = parser.parse_args()
-    if args.grad_dedup:
-        # Dedup adds rows into existing gradient pages (partial-page overwrites
-        # within an epoch), which flash cannot do in place.
-        print("Error: dedup creates overwrites", file=sys.stderr)
-        sys.exit(1)
     if args.row_order == "grouped" and args.io_mode != "ours":
         print("--row_order grouped only applies to io_mode=ours; using original")
         args.row_order = "original"

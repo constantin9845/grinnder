@@ -15,6 +15,7 @@ import time
 import os
 from torch import Tensor
 
+from grinnder.buffer.page_update import plan_page_update
 from grinnder.storage.backend import StorageBackend
 from grinnder.stats import stat, timed, timed_by, trace
 
@@ -176,6 +177,9 @@ class HostBuffer:
         # (otherwise it is written without reading it first).
         self._grad_dedup = grad_dedup
         self._touched: List[Optional[np.ndarray]] = [None] * num_parts
+        # _page_written[pid][page]: the page holds partial sums written in
+        # this pass (read it before adding more rows into it).
+        self._page_written: List[Optional[np.ndarray]] = [None] * num_parts
         # job ids of row writes (read-modify-write) still in flight
         self._pending_row_writes: List[int] = []
 
@@ -1001,6 +1005,7 @@ class HostBuffer:
         self._contrib = {}
         # grad_dedup: every row starts the pass without a partial sum.
         self._touched = [None] * self.num_parts
+        self._page_written = [None] * self.num_parts
 
     def accumulate_raw(
         self,
@@ -1068,8 +1073,9 @@ class HostBuffer:
     # ---- grad_dedup: one gradient row per node, read-modify-write ----------
 
     def _ensure_grad_mapped(self, pid: int, dtype: torch.dtype) -> None:
-        """Give partition pid's gradient tensor its FTL pages (once per run;
-        the mapping is kept and overwritten in place, like activations)."""
+        """Give partition pid's gradient tensor its logical pages (once per
+        run). Page writes move them to fresh physical pages
+        (FTL.prepare_write), like activations rewritten in a later epoch."""
         ftl = self._backend.host_ftl
         file_id = self._file_id(pid)
         if file_id in ftl.tensor_table:
@@ -1092,20 +1098,27 @@ class HostBuffer:
         [intra(pid) | boundary_from_p0 | ...]) into the gradient tensors of
         the partitions those rows belong to.
 
-        Rows that already hold a partial sum from an earlier writer in this
-        pass are read back, added on the GPU and written again; rows touched
-        for the first time are written directly. Rows are handled in SSD
-        order per source partition, so rows next to each other on the SSD
-        (e.g. boundary rows under --row_order grouped) become one read and
-        one write. The read is waited for here; the write runs in the
-        background (wait_accumulations / d2h_synchronize).
+        Works on whole flash pages, since a programmed page cannot be written
+        again (see grinnder/buffer/page_update.py): every page holding one of
+        the rows is staged on the GPU, pages that already hold partial sums
+        from an earlier writer in this pass are read first, the rows are
+        added, and the pages are written whole to fresh physical pages
+        (FTL.prepare_write moves them; the old pages become invalid). The
+        read is waited for here; the write runs in the background
+        (wait_accumulations / d2h_synchronize).
         """
-        # Earlier row writes must land before their rows are read back.
+        # Earlier page writes must land before their pages are read back.
         self.wait_accumulations()
 
         ftl = self._backend.host_ftl
         dim = gpu_grad.size(1)
         row_bytes = dim * gpu_grad.element_size()
+        page_bytes = ftl.page_size
+        if page_bytes % row_bytes:
+            raise ValueError(f"gradient row of {row_bytes} B does not divide the "
+                             f"{page_bytes} B flash page")
+        rpp = page_bytes // row_bytes
+        sector = ftl.sector_size
         device = gpu_grad.device
 
         segments = self._gather_segments(pid, boundaries, gpu_grad.size(0))
@@ -1114,72 +1127,72 @@ class HostBuffer:
             f"partition has {self.part_sizes[pid]}"
         )
 
-        # For every row, in write order (per source partition, sorted by row):
-        # its row in gpu_grad, its device offset, whether it already holds a
-        # partial sum.
-        order_parts, dev_parts, was_parts = [], [], []
-        gpu_off = 0
         with stat.timed("ftl.translate.rows"):
             for src, rows in segments:
-                n = len(rows)
-                if n == 0:
-                    continue
-                self._ensure_grad_mapped(src, gpu_grad.dtype)
-                srt = np.argsort(rows, kind="stable")
-                rows_sorted = rows[srt]
-                order_parts.append(gpu_off + srt)
-                dev_parts.append(
-                    ftl.get_row_file_offsets(self._file_id(src), rows_sorted, row_bytes)
-                    .astype(np.int64)
-                )
-                touched = self._touched[src]
-                if touched is None:
-                    touched = np.zeros(self.part_sizes[src], dtype=bool)
-                    self._touched[src] = touched
-                was_parts.append(touched[rows_sorted])   # copy, before marking
-                touched[rows_sorted] = True
-                gpu_off += n
-        assert gpu_off == gpu_grad.size(0), (
-            f"Gradient has {gpu_grad.size(0)} rows, layout needs {gpu_off}"
-        )
-        order = np.concatenate(order_parts)
-        dev = np.concatenate(dev_parts)
-        rmw_pos = np.flatnonzero(np.concatenate(was_parts))   # write positions to read first
-        n_rows = len(order)
+                if len(rows):
+                    self._ensure_grad_mapped(src, gpu_grad.dtype)
+                    touched = self._touched[src]
+                    if touched is None:
+                        touched = np.zeros(self.part_sizes[src], dtype=bool)
+                        self._touched[src] = touched
+                    touched[rows] = True
+            plan = plan_page_update(segments, rpp, self._page_written, self.part_sizes)
+            assert plan.slot_rows.size == gpu_grad.size(0), (
+                f"Gradient has {gpu_grad.size(0)} rows, layout needs {plan.slot_rows.size}"
+            )
+            # Read addresses first: prepare_write moves the pages it writes.
+            read_dev, read_slot, write_dev, write_slot = [], [], [], []
+            for part in plan.parts:
+                file_id = self._file_id(part.src)
+                if part.old.any():
+                    lbas = ftl.get_tensor_dev_lbas(file_id)[part.pages[part.old]]
+                    read_dev.append(lbas.astype(np.int64) * sector)
+                    read_slot.append(part.slots[part.old])
+                write_dev.append(ftl.prepare_write(file_id, part.pages).astype(np.int64) * sector)
+                write_slot.append(part.slots)
 
-        read_runs = self._merge_runs(dev[rmw_pos], np.arange(len(rmw_pos)), row_bytes)
-        write_runs = self._merge_runs(dev, np.arange(n_rows), row_bytes, count=False)
+        def page_runs(devs, slots) -> Tensor:
+            if not devs:
+                return torch.empty((0, 3), dtype=torch.int64)
+            return self._merge_runs(np.concatenate(devs), np.concatenate(slots),
+                                    page_bytes, count=False)
+
+        read_runs = page_runs(read_dev, read_slot)
+        write_runs = page_runs(write_dev, write_slot)
+        n_read = sum(len(x) for x in read_slot)
 
         stream.wait_stream(torch.cuda.current_stream(device))
         with torch.cuda.stream(stream), torch.no_grad():
-            out = gpu_grad.index_select(0, torch.from_numpy(order).to(device))
-            if len(rmw_pos):
-                prev = torch.empty((len(rmw_pos), dim), dtype=gpu_grad.dtype, device=device)
+            # Pages touched for the first time in this pass start from zeros.
+            staging = torch.zeros((plan.n_slots * rpp, dim), dtype=gpu_grad.dtype, device=device)
+            if read_runs.size(0):
                 with stat.timed("ssd.read.gradient.submit"):
-                    rjob = self._submit_read(prev, read_runs)
+                    rjob = self._submit_read(staging, read_runs)
                 if trace.recording and rjob is not None:
                     trace.event("job", job=rjob, what="gradient.rmw_read", pid=pid,
-                                rows=len(rmw_pos), runs=read_runs.size(0))
+                                pages=n_read, runs=read_runs.size(0))
                 with stat.timed("ssd.read.gradient.wait"):
                     self._ops.gather_wait(rjob)
-                with stat.timed("compute.grad_sum"):
-                    out.index_add_(0, torch.from_numpy(rmw_pos).to(device), prev)
-            # The job keeps `out` alive and starts after the add (stream order).
-            wjob = self._submit_write(out, write_runs)
+            with stat.timed("compute.grad_sum"):
+                staging.index_add_(0, torch.from_numpy(plan.slot_rows).to(device), gpu_grad)
+            # The job keeps `staging` alive and starts after the add (stream order).
+            wjob = self._submit_write(staging, write_runs)
         if wjob is not None:
             self._pending_row_writes.append(wjob)
             if trace.recording:
                 trace.event("job", job=wjob, what="write.gradient.rows", pid=pid,
-                            rows=n_rows, runs=write_runs.size(0))
+                            rows=int(gpu_grad.size(0)), pages=plan.n_slots,
+                            runs=write_runs.size(0))
 
-        stat.breakdown.count("grad.rows.written", n_rows)
-        stat.breakdown.count("grad.rows.rmw", len(rmw_pos))
+        stat.breakdown.count("grad.rows.written", int(gpu_grad.size(0)))
+        stat.breakdown.count("grad.pages.written", plan.n_slots)
+        stat.breakdown.count("grad.pages.rmw", n_read)
         stat.breakdown.count("grad.write.runs", write_runs.size(0))
         stat.breakdown.count("grad.rmw.read.runs", read_runs.size(0))
         with stat.timed("ftl.log"):
             print(
-                f"[grad_rmw] {self._file_prefix} pid={pid} rows={n_rows} "
-                f"read_back={len(rmw_pos)} read_runs={read_runs.size(0)} "
+                f"[grad_rmw] {self._file_prefix} pid={pid} rows={gpu_grad.size(0)} "
+                f"pages={plan.n_slots} read_back={n_read} read_runs={read_runs.size(0)} "
                 f"write_runs={write_runs.size(0)}"
             )
 

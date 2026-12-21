@@ -248,18 +248,24 @@ class FTL:
         #   l2p[lpn]          physical page index, -1 = unmapped
         #   p2l[page_index]   LPN, -1 = none
         #   valid[page_index] page holds live data
+        #   programmed[page_index] page was written since the start; flash
+        #                     cannot program it again without an erase
+        #                     (there is none: no GC), see prepare_write
         idx_dtype = np.int32 if self.total_pages < 2**31 else np.int64
         self.l2p = np.full(self.total_lpn, -1, dtype=idx_dtype)
         self.p2l = np.full(self.total_pages, -1, dtype=idx_dtype)
         self.valid = np.zeros(self.total_pages, dtype=np.bool_)
+        self.programmed = np.zeros(self.total_pages, dtype=np.bool_)
         self.next_page = 0
         self._check_ppa_packing()
 
         self.tensor_table = {}
         self.next_free_lba = 0
 
-        # Bumped on every L2P change; cached per-tensor device LBA arrays
-        # (get_tensor_dev_lbas) are rebuilt when it moved.
+        # Bumped by L2P changes that can touch any tensor (write_lpn,
+        # set_mapping, ...). Tensor-level changes (map, move, unmap) only bump
+        # that tensor's meta["_rev"]. Cached per-tensor device LBA arrays
+        # (get_tensor_dev_lbas) are rebuilt when either moved.
         self._map_version = 0
 
         # SSD <-> GPU data path: cuFile batch I/O (True) or NVMe passthrough
@@ -336,9 +342,10 @@ class FTL:
     def _lpns_of(self, meta):
         return (np.asarray(meta["lba_list"], dtype=np.int64) // self.nsec)
 
-    def _write_lpns(self, lpns):
+    def _write_lpns(self, lpns, bump=True):
         """Map each LPN to a fresh physical page (out-of-place, like
-        write_lpn) and invalidate its old page. Returns the page indices."""
+        write_lpn) and invalidate its old page. Returns the page indices.
+        bump=False: the caller tracks the change per tensor (meta["_rev"])."""
         lpns = np.asarray(lpns, dtype=np.int64)
         n = lpns.shape[0]
         if n == 0:
@@ -361,10 +368,11 @@ class FTL:
         self.l2p[lpns] = new
         self.p2l[new] = lpns
         self.valid[new] = True
-        self._map_version += 1
+        if bump:
+            self._map_version += 1
         return new
 
-    def _invalidate_lpns(self, lpns):
+    def _invalidate_lpns(self, lpns, bump=True):
         lpns = np.asarray(lpns, dtype=np.int64)
         old = self.l2p[lpns]
         old = old[old >= 0]
@@ -372,7 +380,8 @@ class FTL:
             self.valid[old] = False
             self.p2l[old] = -1
         self.l2p[lpns] = -1
-        self._map_version += 1
+        if bump:
+            self._map_version += 1
 
     def _mapped_pages(self, lpns, what):
         """Physical page indices of LPNs; error if any is unmapped."""
@@ -617,7 +626,7 @@ class FTL:
         # One fresh physical page per LPN (same allocation order as calling
         # write_lpn page by page). Device LBA of a page = page_index * nsec.
         lpns = page_start_lbas.astype(np.int64) // sectors_per_page
-        page_idx = self._write_lpns(lpns)
+        page_idx = self._write_lpns(lpns, bump=False)   # fresh LBAs: no other tensor changes
         dev_lbas = page_idx.astype(np.uint64) * np.uint64(sectors_per_page)
         mapped_ppas = self._pack_ppa(page_idx)
 
@@ -630,11 +639,14 @@ class FTL:
             "total_bytes": total_bytes,
             "physical_bytes": pages_needed * bytes_per_page,
             "page_bytes": bytes_per_page,          
-            "num_pages": pages_needed,             
+            "num_pages": pages_needed,
+            "_rev": 0,                             # bumped when its pages move
             "num_sectors": sectors_needed,         
             "start_lba": start_lba,                
             "end_lba": end_lba,
             "lba_list": page_start_lbas,           
+            # As first mapped; pages that move later (prepare_write) are not
+            # updated here: use get_tensor_dev_lbas / get_tensor_io_runs.
             "dev_lba_list": dev_lbas,              
             "io_runs": self._build_io_runs(dev_lbas),
             "ppa_uint64_list": mapped_ppas,        
@@ -736,8 +748,9 @@ class FTL:
 
         meta = self.tensor_table[file_id]
 
-        # Invalidate every LPN belonging to this tensor.
-        self._invalidate_lpns(self._lpns_of(meta))
+        # Invalidate every LPN belonging to this tensor (its LBAs are never
+        # handed out again, so no other tensor's cache changes).
+        self._invalidate_lpns(self._lpns_of(meta), bump=False)
 
         del self.tensor_table[file_id]
 
@@ -783,7 +796,7 @@ class FTL:
 
         assert not tensor.is_cuda and tensor.is_contiguous()
         with stat.timed("ftl.runs.build"):
-            runs = self.get_tensor_io_runs(file_id)
+            runs = self._build_io_runs(self.prepare_write(file_id))
             runs_t = torch.tensor(runs, dtype=torch.int64)
         self._ops.device_write(self.device_fd, tensor, runs_t, self.sector_size, self.page_size)
 
@@ -801,9 +814,10 @@ class FTL:
             "gpu_write requires a contiguous CUDA tensor"
         )
 
-        # Same LBA runs as device_write; read from the current mapping.
+        # Same LBA runs as device_write. A rewrite moves the tensor to
+        # fresh pages (prepare_write): flash pages are never programmed twice.
         with stat.timed("ftl.runs.build"):
-            runs = self.get_tensor_io_runs(file_id)
+            runs = self._build_io_runs(self.prepare_write(file_id))
             runs_t = torch.tensor(runs, dtype=torch.int64).reshape(-1, 3)
         if self.gds:
             # cuFile batch writes (GDS path)
@@ -854,6 +868,7 @@ class FTL:
         # Pages handed out (below next_page) whose data was overwritten or
         # deleted; GC would reclaim these.
         invalid_pages = int(np.count_nonzero(~self.valid[: self.next_page]))
+        programmed_pages = int(np.count_nonzero(self.programmed))
 
         free_pages = (
             self.total_pages
@@ -872,6 +887,7 @@ class FTL:
             "valid_pages": valid_pages,
 
             "invalid_pages": invalid_pages,
+            "programmed_pages": programmed_pages,
 
             "free_pages": free_pages,
 
@@ -921,25 +937,58 @@ class FTL:
     def get_tensor_dev_lbas(self, file_id):
         """Device LBA of each page of a tensor, from the current mapping.
 
-        Cached per tensor: recomputed only after the L2P mapping changed
-        (_map_version).
+        Cached per tensor: recomputed only after its mapping changed
+        (meta["_rev"]) or a generic L2P change (_map_version).
         """
         meta = self.tensor_table[file_id]
+        key = (self._map_version, meta.get("_rev", 0))
         cached = meta.get("_dev_lba_cache")
-        if cached is not None and cached[0] == self._map_version:
+        if cached is not None and cached[0] == key:
             stat.breakdown.count("ftl.lookup.hit")
             return cached[1]
         stat.breakdown.count("ftl.lookup.miss")
         with stat.timed("ftl.lookup.walk"):
             out = self._walk_tensor_dev_lbas(file_id, meta)
         out.setflags(write=False)   # shared by all callers
-        meta["_dev_lba_cache"] = (self._map_version, out)
+        meta["_dev_lba_cache"] = (key, out)
         return out
 
     def _walk_tensor_dev_lbas(self, file_id, meta):
         # Device LBA of a page = physical page index * sectors per page
         # (PPA.get_index() with sec = 0).
         idx = self._mapped_pages(self._lpns_of(meta), f"'{file_id}'")
+        return idx.astype(np.uint64) * np.uint64(self.nsec)
+
+    def prepare_write(self, file_id, pages=None):
+        """Device LBAs to write pages of a tensor to, never programming a
+        flash page twice.
+
+        Flash cannot overwrite a page in place. A page of the tensor that
+        was programmed before moves to a fresh physical page (out of place,
+        like a device FTL: the old page becomes invalid and stays used, there
+        is no GC). A page not programmed yet is written where it is mapped.
+        Every page returned is marked programmed, so call this once per write.
+
+        pages: page indices within the tensor, unique (default: all, in order).
+        Returns the device LBA of each page, in the order given.
+        """
+        meta = self.tensor_table[file_id]
+        lpns = self._lpns_of(meta)
+        if pages is not None:
+            pages = np.asarray(pages, dtype=np.int64)
+            lpns = lpns[pages]
+            if np.unique(lpns).size != lpns.size:
+                raise ValueError(f"prepare_write('{file_id}'): pages must be unique")
+        idx = self._mapped_pages(lpns, f"'{file_id}'")
+        used = self.programmed[idx]
+        if used.any():
+            idx = idx.copy()
+            idx[used] = self._write_lpns(lpns[used], bump=False)
+            meta["_rev"] = meta.get("_rev", 0) + 1
+            stat.breakdown.count("ftl.pages.moved", int(used.sum()))
+        if self.programmed[idx].any():           # fresh pages are never programmed
+            raise RuntimeError(f"write to '{file_id}' would program a flash page twice")
+        self.programmed[idx] = True
         return idx.astype(np.uint64) * np.uint64(self.nsec)
 
     @timed("ftl.runs.build")

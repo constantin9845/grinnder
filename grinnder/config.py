@@ -82,9 +82,11 @@ class GriNNderConfig:
     #          sequential write); the owner sums the copies when it reads.
     #          Boundary rows are stored once per partition that uses them.
     #   True:  one gradient row per node: each partition adds its rows into
-    #          the owners' gradient tensors (read-modify-write of the rows
-    #          that already hold a partial sum). Less SSD space, more small
-    #          reads/writes; --row_order grouped makes them larger.
+    #          the owners' gradient tensors, a whole flash page at a time:
+    #          pages that already hold partial sums are read, the rows added,
+    #          and every page written to a fresh physical page (a flash page is
+    #          never programmed twice). --row_order grouped puts the rows of a
+    #          partition on fewer pages.
     grad_dedup: bool = False
 
     # Ours only: SSD <-> GPU data path of the FTL reads and writes.
