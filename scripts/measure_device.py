@@ -6,7 +6,7 @@
 Read-only; nothing on the device is changed.
     --q          NVMe I/O queue entries - 1            (sysfs, no I/O)
     --mdts       max bytes per command                 (sysfs, no I/O)
-    --c-sub-ns   host cost to submit one I/O: fio's submission latency (slat),
+    --c-sub-ns   host cost to submit one I/O: fio's mean submission latency (slat),
                  16 KiB random reads, one I/O per submit call, so an upper
                  bound for a path that submits a whole job at once
 
@@ -39,10 +39,10 @@ def parse_fio(stdout: str) -> dict:
     return json.loads(stdout[stdout.index("{"):])["jobs"][0]
 
 
-def slat(side: dict) -> dict:
-    s = side["slat_ns"]
-    return {"mean": float(s["mean"]),
-            "p50": float(s.get("percentile", {}).get("50.000000", s["mean"]))}
+def slat_mean_ns(side: dict) -> float:
+    """Submission latency (fio slat): handing one I/O to the kernel. The mean,
+    since the replay charges it for every I/O."""
+    return float(side["slat_ns"]["mean"])
 
 
 def run_fio(dev: str, engine: str, depth: int, runtime: int) -> dict:
@@ -50,7 +50,7 @@ def run_fio(dev: str, engine: str, depth: int, runtime: int) -> dict:
            f"--ioengine={engine}", "--rw=randread", "--bs=16k", "--norandommap",
            "--randrepeat=0", f"--iodepth={depth}", "--iodepth_batch_submit=1",
            "--size=1g", "--time_based", f"--runtime={runtime}", "--ramp_time=2",
-           "--slat_percentiles=1", "--output-format=json"]
+           "--output-format=json"]
     r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                        universal_newlines=True)
     if r.returncode != 0:
@@ -77,13 +77,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     q = int(qdepth) - 1 if qdepth else None   # one slot of an NVMe queue stays empty
 
     r = run_fio(dev, a.ioengine, a.depth, a.runtime)
-    s = slat(r)
+    s = slat_mean_ns(r)
 
     print(f"device       {dev}")
     print(f"queue        {qdepth} entries per I/O queue" if qdepth else
           "queue        unknown (/sys/module/nvme/parameters/io_queue_depth missing)")
     print(f"max transfer {mdts} B" if mdts else "max transfer unknown")
-    print(f"submission   {s['p50']:.0f} ns p50, {s['mean']:.0f} ns mean per I/O "
+    print(f"submission   {s:.0f} ns mean per I/O "
           f"({a.ioengine}, depth {a.depth}, {r['iops']:.0f} IOPS)")
 
     flags = []
@@ -91,7 +91,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         flags.append(f"--q {q}")
     if mdts:
         flags.append(f"--mdts {mdts}")
-    flags.append(f"--c-sub-ns {s['p50']:.0f}")
+    flags.append(f"--c-sub-ns {s:.0f}")
     print("\nreplay flags:  " + " ".join(flags))
     print("bounce copy:   nvcc -O2 -o bench_copy scripts/bench_copy.cu && ./bench_copy")
     return 0
