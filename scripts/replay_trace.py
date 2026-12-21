@@ -19,6 +19,15 @@ no GC). A device byte offset maps to a die exactly like the host FTL
 submitted at once (at most Q in flight); jobs hold the SSD one at a time, as
 with the global cuFile batch lock.
 
+--bounce adds a second replay of the same trace without GDS: the data goes
+through a host bounce buffer, so every I/O gets one extra copy (reads: host ->
+GPU after the I/O completes; writes: GPU -> host before the write starts).
+Each copy costs --copy-ns + bytes / --copy-gbps on one copy engine per
+direction, one copy per I/O (roughly what cuFile's compat mode does). Everything else is
+the same (die model, all-at-once submission, caller timeline), so the gap
+between the two columns is the copy alone. The SSD-side DMA is the same in both
+paths and is left out of both.
+
 The die-balance section shows where the die-model time comes from: page ops vs
 distinct pages (I/Os touching the same page again), and the busiest die vs the
 same ops spread evenly over all dies (the headroom for placement).
@@ -33,6 +42,10 @@ Options:
                            flash geometry (must match FEMU and the host FTL)
     --allow-orphan-waits   a wait on a job submitted before this epoch counts
                            as already complete, instead of stopping with an error
+    --bounce               also replay without GDS (host bounce buffer), side by side
+    --copy-gbps 25         bounce copy bandwidth, GB/s (PCIe Gen4 x16 ~ 25)
+    --copy-ns 3000         fixed cost per bounce copy; measure both with
+                           scripts/bench_copy.cu on the GPU machine
     --compute              split the caller's time outside SSD waits (the
                            "compute" row) by phase and by breakdown timer
     --json                 print the result as one JSON object
@@ -69,6 +82,9 @@ class Params:
     nlun: int = 8
     pages_per_block: int = 512
     blocks: int = 1024
+    bounce: bool = False         # no GDS: one host <-> GPU copy per I/O
+    copy_gbps: float = 25.0
+    copy_ns: float = 3000.0
 
     @property
     def ndies(self) -> int:
@@ -81,6 +97,9 @@ class Params:
 
     def lat(self, op: str) -> float:
         return self.write_lat_ns if op == "write" else self.read_lat_ns
+
+    def copy_cost(self, nbytes: int) -> float:
+        return self.copy_ns + nbytes / self.copy_gbps    # 1 GB/s = 1 byte/ns
 
 
 # ---------------------------------------------------------------------------
@@ -238,13 +257,20 @@ class DieModel:
         self.p = p
         self.next_avail = [0.0] * p.ndies   # die timelines, global for the whole replay
 
-    def run(self, ios: List[Io], t: float, q: int, c_sub: float) -> float:
+    def run(self, ios: List[Io], t: float, q: int, c_sub: float,
+            ready: Optional[List[float]] = None,
+            done: Optional[List[float]] = None) -> float:
+        """Run ios submitted from t; returns the last completion.
+        ready[k]: I/O k cannot start before it (bounce writes: copy done).
+        done: filled with each I/O's completion time."""
         p = self.p
         nxt = self.next_avail
         inflight: List[float] = []          # completion times: the NVMe queue
         end = t
         for k, io in enumerate(ios):        # submission order
             arrive = t + k * c_sub
+            if ready is not None and ready[k] > arrive:
+                arrive = ready[k]
             if len(inflight) >= q:
                 arrive = max(arrive, heapq.heappop(inflight))   # queue full: wait for a slot
             lat = p.lat(io.op)
@@ -257,9 +283,23 @@ class DieModel:
                 if s > io_end:
                     io_end = s
             heapq.heappush(inflight, io_end)
+            if done is not None:
+                done.append(io_end)
             if io_end > end:
                 end = io_end
         return end
+
+
+def io_groups(ios: List[Io]) -> List[List[int]]:
+    """Positions of the MDTS pieces of each original I/O (pieces are adjacent)."""
+    groups: List[List[int]] = []
+    last = None
+    for k, io in enumerate(ios):
+        if io.io != last:
+            groups.append([])
+            last = io.io
+        groups[-1].append(k)
+    return groups
 
 
 # ---------------------------------------------------------------------------
@@ -277,6 +317,9 @@ class Simulator:
         self.dies = DieModel(p)
         self.lock_free_at = 0.0
         self.pending: List[Tuple[float, int]] = []   # (enq, job id)
+        # bounce: one copy engine per direction, shared by all jobs
+        self.h2d_free = self.d2h_free = 0.0
+        self.h2d_busy = self.d2h_busy = 0.0
 
     def submit(self, job: Job, t: float) -> None:
         job.ready = t + job.ready_delay      # wait for the GPU (reads: dst free, writes: src done)
@@ -288,9 +331,39 @@ class Simulator:
         enq, jid = heapq.heappop(self.pending)
         job = self.jobs[jid]
         start = max(enq, self.lock_free_at)
-        t = self.dies.run(all_ios(job, self.p), start + job.setup, self.p.q, self.p.c_sub_ns)
-        self.lock_free_at = t
-        job.end = t + job.post
+        p = self.p
+        ios = all_ios(job, p)
+        if not p.bounce:
+            t = self.dies.run(ios, start + job.setup, p.q, p.c_sub_ns)
+            data = t
+        elif job.op == "write":
+            # GPU -> bounce buffer, per I/O from when the job is ready (the copy
+            # engine does not need the SSD); each write starts once copied.
+            ready = [0.0] * len(ios)
+            for g in io_groups(ios):
+                cost = p.copy_cost(sum(ios[k].bytes for k in g))
+                s = max(enq, self.d2h_free)
+                self.d2h_free = s + cost
+                self.d2h_busy += cost
+                for k in g:
+                    ready[k] = self.d2h_free
+            t = self.dies.run(ios, start + job.setup, p.q, p.c_sub_ns, ready=ready)
+            data = t
+        else:
+            # bounce buffer -> GPU, per I/O in completion order
+            done: List[float] = []
+            t = self.dies.run(ios, start + job.setup, p.q, p.c_sub_ns, done=done)
+            data = t
+            per_io = sorted((max(done[k] for k in g), sum(ios[k].bytes for k in g))
+                            for g in io_groups(ios))
+            for c, nbytes in per_io:
+                cost = p.copy_cost(nbytes)
+                s = max(c, self.h2d_free)
+                self.h2d_free = s + cost
+                self.h2d_busy += cost
+                data = max(data, self.h2d_free)
+        self.lock_free_at = t                # the SSD is free once the flash is done
+        job.end = data + job.post
         job.complete = True
 
     def advance(self, time: float) -> None:
@@ -359,6 +432,9 @@ def replay(jobs: Dict[int, Job], caller: List[CallerEvent], p: Params,
 
     if replay_epoch is None:
         replay_epoch = time
+    while sim.pending:                          # jobs never waited on (job time only)
+        sim.run_next()
+    done_jobs = [j for j in jobs.values() if j.complete]
 
     n_ios = sum(len(b.ios) for j in jobs.values() for b in j.batches.values())
     n_bytes = sum(io.bytes for j in jobs.values() for b in j.batches.values() for io in b.ios)
@@ -375,6 +451,9 @@ def replay(jobs: Dict[int, Job], caller: List[CallerEvent], p: Params,
         "ssd_wait_by_op": exposed_op,
         "compute_ns": replay_epoch - exposed,   # caller time outside waits, from the trace
         "epoch_ns": replay_epoch,
+        # per job: ready to go (enq) -> data in place, mean
+        "job_ns_mean": (sum(j.end - j.enq for j in done_jobs) / len(done_jobs)) if done_jobs else 0.0,
+        "copy_busy_ns": {"h2d": sim.h2d_busy, "d2h": sim.d2h_busy},
     }
 
 
@@ -515,6 +594,8 @@ def compute_breakdown(path: str) -> dict:
 def fmt_t(ns: Optional[float]) -> str:
     if ns is None:
         return "-"
+    if ns < 0:
+        return "-" + fmt_t(-ns)
     if ns >= 1e9:
         return f"{ns / 1e9:.3f} s"
     if ns >= 1e6:
@@ -538,13 +619,20 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--pages-per-block", type=int, default=512)
     ap.add_argument("--blocks", type=int, default=1024)
     ap.add_argument("--allow-orphan-waits", action="store_true")
+    ap.add_argument("--bounce", action="store_true")
+    ap.add_argument("--copy-gbps", type=float, default=25.0)
+    ap.add_argument("--copy-ns", type=float, default=3000.0)
     ap.add_argument("--compute", action="store_true")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
 
     p = Params(q=a.q, mdts=a.mdts, c_sub_ns=a.c_sub_ns, read_lat_ns=a.read_lat_ns,
                write_lat_ns=a.write_lat_ns, page=a.page, nch=a.nch, nlun=a.nlun,
-               pages_per_block=a.pages_per_block, blocks=a.blocks)
+               pages_per_block=a.pages_per_block, blocks=a.blocks,
+               copy_gbps=a.copy_gbps, copy_ns=a.copy_ns)
+    if a.copy_gbps <= 0 or a.copy_ns < 0:
+        print("error: --copy-gbps must be > 0 and --copy-ns >= 0", file=sys.stderr)
+        return 1
     jobs, caller = load_trace(a.path)
     if not any(j.submit_t is not None for j in jobs.values()):
         # --gds 0 (NVMe passthrough) shares the wait function, so its traces
@@ -556,6 +644,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 1
     try:
         res = replay(jobs, caller, p, allow_orphans=a.allow_orphan_waits)
+        bres = None
+        if a.bounce:
+            pb = Params(**{**vars(p), "bounce": True})
+            bres = replay(jobs, caller, pb, allow_orphans=a.allow_orphan_waits)
     except OrphanWait as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
@@ -566,6 +658,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         res["die_balance"] = bal
         if comp is not None:
             res["compute_breakdown"] = comp
+        if bres is not None:
+            res["bounce"] = bres
         res["params"] = vars(a)
         print(json.dumps(res))
         return 0
@@ -576,13 +670,34 @@ def main(argv: Optional[List[str]] = None) -> int:
     print(f"params  Q={p.q} MDTS={p.mdts // 1024} KiB c_sub={fmt_t(p.c_sub_ns)} "
           f"read={fmt_t(p.read_lat_ns)} write={fmt_t(p.write_lat_ns)} "
           f"dies={p.nch}x{p.nlun} page={p.page // 1024} KiB")
-    print()
-    print(f"{'SSD wait (exposed)':24}{fmt_t(res['ssd_wait_ns']):>14}")
-    for op in ("read", "write", "other"):
-        if op in res["ssd_wait_by_op"]:
-            print(f"{'  ' + op:24}{fmt_t(res['ssd_wait_by_op'][op]):>14}")
-    print(f"{'compute (from trace)':24}{fmt_t(res['compute_ns']):>14}")
-    print(f"{'epoch time':24}{fmt_t(res['epoch_ns']):>14}")
+    if bres is None:
+        print()
+        print(f"{'SSD wait (exposed)':24}{fmt_t(res['ssd_wait_ns']):>14}")
+        for op in ("read", "write", "other"):
+            if op in res["ssd_wait_by_op"]:
+                print(f"{'  ' + op:24}{fmt_t(res['ssd_wait_by_op'][op]):>14}")
+        print(f"{'compute (from trace)':24}{fmt_t(res['compute_ns']):>14}")
+        print(f"{'epoch time':24}{fmt_t(res['epoch_ns']):>14}")
+        print(f"{'job time, mean':24}{fmt_t(res['job_ns_mean']):>14}   (job ready -> data in place)")
+    else:
+        print(f"bounce  one copy per I/O: {fmt_t(p.copy_ns)} + bytes / {p.copy_gbps:g} GB/s")
+        print()
+        print(f"{'':24}{'GDS':>14}{'bounce':>14}{'bounce - GDS':>16}")
+
+        def row(label: str, g: float, b: float) -> None:
+            print(f"{label:24}{fmt_t(g):>14}{fmt_t(b):>14}{fmt_t(b - g):>16}")
+
+        row("SSD wait (exposed)", res["ssd_wait_ns"], bres["ssd_wait_ns"])
+        for op in ("read", "write", "other"):
+            if op in res["ssd_wait_by_op"]:
+                row("  " + op, res["ssd_wait_by_op"][op], bres["ssd_wait_by_op"].get(op, 0.0))
+        row("compute (from trace)", res["compute_ns"], bres["compute_ns"])
+        row("epoch time", res["epoch_ns"], bres["epoch_ns"])
+        row("job time, mean", res["job_ns_mean"], bres["job_ns_mean"])
+        print(f"{'copy engine busy':24}{'':>14}"
+              f"{'H2D ' + fmt_t(bres['copy_busy_ns']['h2d']):>16}"
+              f"{'D2H ' + fmt_t(bres['copy_busy_ns']['d2h']):>16}")
+        print("(job time: from a job being ready to its data being in place, mean over jobs)")
 
     print("\ndie balance (per job, all I/Os at once on idle dies, summed over jobs)")
     for op in ("read", "write"):

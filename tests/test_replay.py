@@ -225,6 +225,70 @@ def test_compute_breakdown_by_timer_and_phase(tmp_path):
     assert c["rows_translated"] == 5
 
 
+COPY = 1_000 + PAGE / 16.0     # bounce copy of one page: --copy-ns 1000, --copy-gbps 16
+
+
+def test_bounce_read_copies_each_io_once_it_completes(tmp_path):
+    # Pages 0 and 64 are both on die 0: the I/Os finish at R and 2R. The first
+    # copy runs while the second I/O is still on the die.
+    w = TraceWriter(tmp_path / "t.jsonl")
+    w.ev(0, "epoch.begin", epoch=1)
+    one_job(w, 0, "read", submit=0, start=0, ios=[(0, PAGE), (64 * PAGE, PAGE)],
+            batch_t0=1, batch_t1=10, end=10)
+    w.ev(0, "gds.wait_begin", job=0)
+    w.ev(20, "gds.wait_end", job=0)
+    path = w.save()
+    gds = run(path, copy_ns=1_000, copy_gbps=16.0)
+    bounce = run(path, bounce=True, copy_ns=1_000, copy_gbps=16.0)
+    assert gds["ssd_wait_ns"] == 2 * R
+    assert gds["copy_busy_ns"] == {"h2d": 0.0, "d2h": 0.0}
+    assert bounce["ssd_wait_ns"] == 2 * R + COPY
+    assert bounce["job_ns_mean"] == 2 * R + COPY
+    assert bounce["copy_busy_ns"] == {"h2d": 2 * COPY, "d2h": 0.0}
+
+
+def test_bounce_write_copies_to_the_host_before_the_program(tmp_path):
+    w = TraceWriter(tmp_path / "t.jsonl")
+    w.ev(0, "epoch.begin", epoch=1)
+    one_job(w, 0, "write", submit=0, start=1_000, ios_t=4_000, ios=[(0, PAGE)],
+            batch_t0=5_000, batch_t1=9_000, end=9_500)
+    w.ev(0, "gds.wait_begin", job=0)
+    w.ev(10_000, "gds.wait_end", job=0)
+    path = w.save()
+    assert run(path)["ssd_wait_ns"] == 4_000 + W
+    bounce = run(path, bounce=True, copy_ns=1_000, copy_gbps=16.0)
+    # enq = 4 us, GPU -> host copy, then the program
+    assert bounce["ssd_wait_ns"] == 4_000 + COPY + W
+    assert bounce["copy_busy_ns"] == {"h2d": 0.0, "d2h": COPY}
+
+
+def test_bounce_copies_once_per_io_not_per_mdts_piece():
+    p = rt.Params(bounce=True, copy_ns=1_000, copy_gbps=16.0, mdts=PAGE)
+    job = rt.Job(0, op="read")
+    job.batch(0).ios.append(rt.Io(0, 0, 4 * PAGE, "read"))     # 4 pieces, dies 0..3
+    sim = rt.Simulator({0: job}, p)
+    sim.submit(job, 0.0)
+    assert sim.finish(job) == R + 1_000 + 4 * PAGE / 16.0
+
+
+def test_cli_bounce_side_by_side(tmp_path, capsys):
+    w = TraceWriter(tmp_path / "t.jsonl")
+    w.ev(0, "epoch.begin", epoch=1)
+    one_job(w, 0, "read", submit=0, start=0, ios=[(0, PAGE)], batch_t0=1, batch_t1=2, end=2)
+    w.ev(0, "gds.wait_begin", job=0)
+    w.ev(10, "gds.wait_end", job=0)
+    w.ev(20, "epoch.end", epoch=1)
+    path = w.save()
+    args = [path, "--bounce", "--copy-ns", "1000", "--copy-gbps", "16"]
+    assert rt.main(args) == 0
+    assert "bounce - GDS" in capsys.readouterr().out
+    assert rt.main(args + ["--json"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["ssd_wait_ns"] == R
+    assert out["bounce"]["ssd_wait_ns"] == R + COPY
+    assert rt.main([path, "--bounce", "--copy-gbps", "0"]) == 1
+
+
 def test_cli_json(tmp_path, capsys):
     w = TraceWriter(tmp_path / "t.jsonl")
     w.ev(0, "epoch.begin", epoch=1)
