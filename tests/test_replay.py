@@ -102,8 +102,18 @@ def test_queue_depth_delays_ios_when_full():
     ios = [rt.Io(0, 0, PAGE, "read"), rt.Io(1, PAGE, PAGE, "read")]   # dies 0 and 1
     assert rt.DieModel(rt.Params()).run(ios, 0.0, q=2, c_sub=0.0) == R
     assert rt.DieModel(rt.Params()).run(ios, 0.0, q=1, c_sub=0.0) == 2 * R
-    # submission cost: the second I/O arrives 5 us later
-    assert rt.DieModel(rt.Params()).run(ios, 0.0, q=2, c_sub=5_000.0) == R + 5_000
+    # one submit call per I/O, 5 us each: the I/Os reach the SSD at 5 and 10 us
+    assert rt.DieModel(rt.Params(sub_batch=1)).run(ios, 0.0, q=2, c_sub=5_000.0) == R + 10_000
+    # both in one call: they arrive together after it
+    assert rt.DieModel(rt.Params(sub_batch=2)).run(ios, 0.0, q=2, c_sub=5_000.0) == R + 5_000
+
+
+def test_submit_calls_cover_sub_batch_ios_each():
+    # 3 I/Os on dies 0..2, 2 per call of 5 us: arrive at 5, 5, 10 us
+    ios = [rt.Io(k, k * PAGE, PAGE, "read") for k in range(3)]
+    done = []
+    rt.DieModel(rt.Params(sub_batch=2)).run(ios, 0.0, q=8, c_sub=5_000.0, done=done)
+    assert done == [R + 5_000, R + 5_000, R + 10_000]
 
 
 def test_jobs_hold_the_ssd_one_at_a_time(tmp_path):

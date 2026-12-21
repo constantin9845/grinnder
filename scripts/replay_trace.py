@@ -35,7 +35,10 @@ same ops spread evenly over all dies (the headroom for placement).
 Options:
     --q 1023               per-queue NVMe depth (I/Os in flight)
     --mdts 131072          max transfer size in bytes; larger I/Os are split
-    --c-sub-ns 0           host submission cost per I/O
+    --c-sub-ns 0           host cost of one submit call (syscall, doorbell)
+    --sub-batch 128        I/Os per submit call (cuFile's batch size); a job's
+                           I/Os reach the SSD in groups of this many, group b
+                           after (b + 1) calls. 1 = one call per I/O
     --read-lat-ns 40000    page read latency
     --write-lat-ns 200000  page program latency
     --page 16384 --nch 8 --nlun 8 --pages-per-block 512 --blocks 1024
@@ -74,7 +77,8 @@ EPOCH_MARKS = ("epoch.begin", "epoch.end")
 class Params:
     q: int = 1023
     mdts: int = 128 * 1024
-    c_sub_ns: float = 0.0
+    c_sub_ns: float = 0.0        # per submit call
+    sub_batch: int = 128         # I/Os per submit call
     read_lat_ns: float = 40_000.0
     write_lat_ns: float = 200_000.0
     page: int = 16384
@@ -268,7 +272,7 @@ class DieModel:
         inflight: List[float] = []          # completion times: the NVMe queue
         end = t
         for k, io in enumerate(ios):        # submission order
-            arrive = t + k * c_sub
+            arrive = t + (k // p.sub_batch + 1) * c_sub if c_sub else t
             if ready is not None and ready[k] > arrive:
                 arrive = ready[k]
             if len(inflight) >= q:
@@ -611,6 +615,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--q", type=int, default=1023)
     ap.add_argument("--mdts", type=int, default=128 * 1024)
     ap.add_argument("--c-sub-ns", type=float, default=0.0)
+    ap.add_argument("--sub-batch", type=int, default=128)
     ap.add_argument("--read-lat-ns", type=float, default=40_000.0)
     ap.add_argument("--write-lat-ns", type=float, default=200_000.0)
     ap.add_argument("--page", type=int, default=16384)
@@ -626,10 +631,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
 
-    p = Params(q=a.q, mdts=a.mdts, c_sub_ns=a.c_sub_ns, read_lat_ns=a.read_lat_ns,
+    p = Params(q=a.q, mdts=a.mdts, c_sub_ns=a.c_sub_ns, sub_batch=a.sub_batch,
+               read_lat_ns=a.read_lat_ns,
                write_lat_ns=a.write_lat_ns, page=a.page, nch=a.nch, nlun=a.nlun,
                pages_per_block=a.pages_per_block, blocks=a.blocks,
                copy_gbps=a.copy_gbps, copy_ns=a.copy_ns)
+    if a.sub_batch < 1:
+        print("error: --sub-batch must be >= 1", file=sys.stderr)
+        return 1
     if a.copy_gbps <= 0 or a.copy_ns < 0:
         print("error: --copy-gbps must be > 0 and --copy-ns >= 0", file=sys.stderr)
         return 1
@@ -667,7 +676,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     print(f"trace   {a.path}")
     print(f"jobs    {res['jobs']} ({res['reads']} read, {res['writes']} write), "
           f"{res['ios']} I/Os, {res['bytes'] / 2**30:.3f} GiB, {res['waits']} waits")
-    print(f"params  Q={p.q} MDTS={p.mdts // 1024} KiB c_sub={fmt_t(p.c_sub_ns)} "
+    print(f"params  Q={p.q} MDTS={p.mdts // 1024} KiB c_sub={fmt_t(p.c_sub_ns)}/{p.sub_batch} I/Os "
           f"read={fmt_t(p.read_lat_ns)} write={fmt_t(p.write_lat_ns)} "
           f"dies={p.nch}x{p.nlun} page={p.page // 1024} KiB")
     if bres is None:
