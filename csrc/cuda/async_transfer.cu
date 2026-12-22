@@ -31,14 +31,17 @@
 #include <tuple>
 #include <sys/syscall.h>
 
-// GDS mode, set from Python by StorageBackend (config.gds, i.e. --gds) through
-// set_gds_direct() before any I/O. On, Python uses the cuFile batch functions
-// and these two workarounds that the real GDS path needs are applied:
+// Real-GDS workarounds, set from Python by StorageBackend through
+// set_gds_direct() before any I/O: on for --gds 1 (cuFile on the real GDS
+// path), off otherwise. Python picks the path itself (cuFile batch functions
+// for --gds 1|2, NVMe passthrough for --gds 0); this flag only turns on the two
+// workarounds the real GDS path needs:
 //  - each batch IO gets its own devPtr_base with devPtr_offset = 0, because for
 //    unregistered buffers GDS rejects devPtr_offset + size > 1 MiB;
 //  - only one cuFile batch runs at a time, because overlapping batches hit an
 //    internal libcufile assertion (cufio_batch line 521).
-// Off (default), Python uses the NVMe passthrough functions instead.
+// --gds 2 runs the cuFile batch functions with cuFile forced into compat mode
+// (CUFILE_FORCE_COMPAT_MODE=true), which needs neither and runs faster without.
 static std::atomic<bool> g_gds_direct{false};
 
 void set_gds_direct(bool on) { g_gds_direct.store(on); }

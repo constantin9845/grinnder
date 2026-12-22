@@ -52,8 +52,9 @@ bool device_read_and_verify(
 
 int64_t register_fd(int raw_fd);
 
-/* GDS mode (cuFile batch path + its workarounds). Set by StorageBackend from
-   config.gds (--gds) before any I/O; off by default. */
+/* Real-GDS workarounds for the cuFile batch path (see async_transfer.cu). Set
+   by StorageBackend before any I/O: on for --gds 1 only (off for --gds 0, and
+   for --gds 2 = cuFile in compat mode); off by default. */
 void set_gds_direct(bool on);
 bool get_gds_direct();
 
