@@ -52,6 +52,11 @@ Options:
     --compute              split the caller's time outside SSD waits (the
                            "compute" row) by phase and by breakdown timer
     --json                 print the result as one JSON object
+    --quiet                no progress output
+
+Progress goes to stderr, one line per stage ([stage/stages] done/total, %,
+elapsed, time left): updated in place on a terminal, a new line every 30 s
+when stderr is a file or pipe (nohup, 2> log).
 
 Python 3.8+, standard library only.
 """
@@ -61,9 +66,94 @@ from __future__ import annotations
 import argparse
 import heapq
 import json
+import os
 import sys
 from dataclasses import dataclass, field
+from time import monotonic
 from typing import Dict, List, Optional, Tuple
+
+# ---------------------------------------------------------------------------
+# Progress (stderr)
+# ---------------------------------------------------------------------------
+
+class Progress:
+    """Progress of one stage on stderr. Off unless main() turns it on, so
+    the functions stay quiet when called from tests or other scripts.
+
+    A terminal gets one line rewritten about twice a second; a file or pipe
+    gets a new line every 30 s. Every stage ends with a "done in" line."""
+
+    enabled = False
+    stages = 0          # set by main(): number of stages in this run
+    stage = 0
+    _open = False       # a terminal line without its newline yet
+
+    def __init__(self, label: str, total: float, unit: str = "", scale: float = 1.0):
+        Progress.stage += 1
+        self.label = f"[{Progress.stage}/{Progress.stages}] {label}" if Progress.stages else label
+        self.total = max(float(total), 0.0)
+        self.unit = unit
+        self.scale = scale          # shown value = count / scale (bytes -> MiB)
+        self.done = 0.0
+        self.tty = sys.stderr.isatty()
+        self.every = 0.5 if self.tty else 30.0
+        self.t0 = monotonic()
+        self.next = self.t0 + self.every
+
+    def add(self, n: float = 1) -> None:
+        self.done += n
+        if Progress.enabled:
+            now = monotonic()
+            if now >= self.next:
+                self.next = now + self.every
+                self._show(now)
+
+    def _show(self, now: float) -> None:
+        el = now - self.t0
+        if self.total > 0:
+            frac = min(self.done / self.total, 1.0)
+            left = f", ~{fmt_s(el * (1 - frac) / frac)} left" if frac > 0 else ""
+            msg = (f"{self.label}  {fmt_n(self.done / self.scale)}/{fmt_n(self.total / self.scale)}"
+                   f" {self.unit}  {frac:6.1%}  {fmt_s(el)} elapsed{left}")
+        else:
+            msg = f"{self.label}  {fmt_n(self.done / self.scale)} {self.unit}  {fmt_s(el)} elapsed"
+        self._emit(msg, final=False)
+
+    def _emit(self, msg: str, final: bool) -> None:
+        if self.tty:
+            sys.stderr.write("\r" + msg.ljust(100) + ("\n" if final else ""))
+            Progress._open = not final
+        else:
+            sys.stderr.write(msg + "\n")
+        sys.stderr.flush()
+
+    def close(self) -> None:
+        if Progress.enabled:
+            self._emit(f"{self.label}  done in {fmt_s(monotonic() - self.t0)}", final=True)
+
+    @staticmethod
+    def end_line() -> None:
+        """Finish a half-written terminal line (before printing an error)."""
+        if Progress._open:
+            sys.stderr.write("\n")
+            sys.stderr.flush()
+            Progress._open = False
+
+
+def fmt_s(sec: float) -> str:
+    sec = int(round(sec))
+    h, rem = divmod(sec, 3600)
+    m, s_ = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s_:02d}" if h else f"{m}:{s_:02d}"
+
+
+def fmt_n(x: float) -> str:
+    if x >= 1e6:
+        return f"{x / 1e6:.2f}M"
+    if x >= 1e4:
+        return f"{x / 1e3:.1f}K"
+    return f"{x:.0f}"
+
 
 CALLER_GDS = ("gds.submit", "gds.wait_begin", "gds.wait_end")
 EPOCH_MARKS = ("epoch.begin", "epoch.end")
@@ -165,8 +255,10 @@ def load_trace(path: str) -> Tuple[Dict[int, Job], List[CallerEvent]]:
     """
     jobs: Dict[int, Job] = {}
     caller: List[CallerEvent] = []
+    prog = Progress("load trace", os.path.getsize(path), "MiB", 2**20)
     with open(path) as f:
         for line in f:
+            prog.add(len(line))
             line = line.strip()
             if not line:
                 continue
@@ -200,6 +292,7 @@ def load_trace(path: str) -> Tuple[Dict[int, Job], List[CallerEvent]]:
                 caller.append((e["seq"], t, ev, None))
     caller.sort()
     derive(jobs)
+    prog.close()
     return jobs, caller
 
 
@@ -324,6 +417,7 @@ class Simulator:
         # bounce: one copy engine per direction, shared by all jobs
         self.h2d_free = self.d2h_free = 0.0
         self.h2d_busy = self.d2h_busy = 0.0
+        self.prog: Optional[Progress] = None    # counts I/Os of jobs run
 
     def submit(self, job: Job, t: float) -> None:
         job.ready = t + job.ready_delay      # wait for the GPU (reads: dst free, writes: src done)
@@ -369,6 +463,8 @@ class Simulator:
         self.lock_free_at = t                # the SSD is free once the flash is done
         job.end = data + job.post
         job.complete = True
+        if self.prog is not None:
+            self.prog.add(sum(len(b.ios) for b in job.batches.values()))
 
     def advance(self, time: float) -> None:
         while self.pending and max(self.pending[0][0], self.lock_free_at) < time:
@@ -383,11 +479,13 @@ class Simulator:
 
 
 def replay(jobs: Dict[int, Job], caller: List[CallerEvent], p: Params,
-           allow_orphans: bool = False) -> dict:
+           allow_orphans: bool = False, label: str = "replay") -> dict:
     for j in jobs.values():                     # replay state, so replay() can run again
         j.submitted = j.complete = False
         j.ready = j.enq = j.end = 0.0
     sim = Simulator(jobs, p)
+    sim.prog = Progress(label, sum(len(b.ios) for j in jobs.values() if j.submit_t is not None
+                                   for b in j.batches.values()), "I/Os")
     time = 0.0
     exposed = 0.0
     exposed_op: Dict[str, float] = {}
@@ -438,6 +536,7 @@ def replay(jobs: Dict[int, Job], caller: List[CallerEvent], p: Params,
         replay_epoch = time
     while sim.pending:                          # jobs never waited on (job time only)
         sim.run_next()
+    sim.prog.close()
     done_jobs = [j for j in jobs.values() if j.complete]
 
     n_ios = sum(len(b.ios) for j in jobs.values() for b in j.batches.values())
@@ -477,11 +576,13 @@ def die_balance(jobs: Dict[int, Job], p: Params) -> dict:
     """
     out = {}
     nd = p.ndies
+    prog = Progress("die balance", 2 * len(jobs), "jobs")
     for op in ("read", "write"):
         n_jobs = ops_total = distinct_total = 0
         busiest = spread = dspread = 0.0
         lat = p.lat(op)
         for job in jobs.values():
+            prog.add()
             if (job.op or "read") != op or not job.batches:
                 continue
             load = [0] * nd
@@ -502,6 +603,7 @@ def die_balance(jobs: Dict[int, Job], p: Params) -> dict:
             dspread += lat * -(-len(seen) // nd)
         out[op] = {"jobs": n_jobs, "page_ops": ops_total, "distinct_pages": distinct_total,
                    "busiest_die_ns": busiest, "spread_ns": spread, "distinct_spread_ns": dspread}
+    prog.close()
     return out
 
 
@@ -523,8 +625,10 @@ def compute_breakdown(path: str) -> dict:
     row writes.
     """
     evs = []
+    prog = Progress("compute: read trace", os.path.getsize(path), "MiB", 2**20)
     with open(path) as f:
         for line in f:
+            prog.add(len(line))
             line = line.strip()
             if not line:
                 continue
@@ -535,6 +639,8 @@ def compute_breakdown(path: str) -> dict:
             a = e.get("args") or {}
             evs.append((e["seq"], e["t_ns"], e["tid"], ev, a))
     evs.sort()
+    prog.close()
+    prog = Progress("compute: walk events", len(evs), "events")
 
     stacks: Dict[int, List[str]] = {}
     by_key: Dict[str, float] = {}
@@ -548,6 +654,7 @@ def compute_breakdown(path: str) -> dict:
     top: List[Tuple[int, int, str, str]] = []   # min-heap (dt, seq, timer, phase)
     rows = 0
     for seq, t, tid, ev, a in evs:
+        prog.add()
         if prev_t is not None and not in_wait and t > prev_t:
             dt = t - prev_t
             st = stacks.get(tid) or stacks.get(prev_tid) or []
@@ -583,6 +690,7 @@ def compute_breakdown(path: str) -> dict:
             in_wait = False
         elif ev == "epoch.end":
             break
+    prog.close()
     return {
         "total_ns": total, "by_phase": by_phase, "by_timer": by_key, "calls": calls,
         "longest": [{"ns": d, "seq": q, "timer": k, "phase": ph}
@@ -629,6 +737,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--copy-ns", type=float, default=3000.0)
     ap.add_argument("--compute", action="store_true")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--quiet", action="store_true")
     a = ap.parse_args(argv)
 
     p = Params(q=a.q, mdts=a.mdts, c_sub_ns=a.c_sub_ns, sub_batch=a.sub_batch,
@@ -642,6 +751,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     if a.copy_gbps <= 0 or a.copy_ns < 0:
         print("error: --copy-gbps must be > 0 and --copy-ns >= 0", file=sys.stderr)
         return 1
+    Progress.enabled = not a.quiet
+    Progress.stage = 0
+    Progress.stages = 3 + bool(a.bounce) + 2 * bool(a.compute)
+    try:
+        return _run(a, p)
+    finally:
+        Progress.end_line()
+        Progress.enabled = False
+        Progress.stages = 0
+
+
+def _run(a: argparse.Namespace, p: Params) -> int:
     jobs, caller = load_trace(a.path)
     if not any(j.submit_t is not None for j in jobs.values()):
         # --gds 0 (NVMe passthrough) shares the wait function, so its traces
@@ -652,12 +773,15 @@ def main(argv: Optional[List[str]] = None) -> int:
               file=sys.stderr)
         return 1
     try:
-        res = replay(jobs, caller, p, allow_orphans=a.allow_orphan_waits)
+        res = replay(jobs, caller, p, allow_orphans=a.allow_orphan_waits,
+                     label="replay (GDS)" if a.bounce else "replay")
         bres = None
         if a.bounce:
             pb = Params(**{**vars(p), "bounce": True})
-            bres = replay(jobs, caller, pb, allow_orphans=a.allow_orphan_waits)
+            bres = replay(jobs, caller, pb, allow_orphans=a.allow_orphan_waits,
+                          label="replay (bounce)")
     except OrphanWait as e:
+        Progress.end_line()
         print(f"error: {e}", file=sys.stderr)
         return 1
     bal = die_balance(jobs, p)

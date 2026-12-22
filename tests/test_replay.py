@@ -310,3 +310,24 @@ def test_cli_json(tmp_path, capsys):
     out = json.loads(capsys.readouterr().out)
     assert out["ssd_wait_ns"] == R
     assert out["die_balance"]["read"]["page_ops"] == 1
+
+
+def test_progress_on_stderr_quiet_and_off_for_library_calls(tmp_path, capsys):
+    w = TraceWriter(tmp_path / "t.jsonl")
+    w.ev(0, "epoch.begin", epoch=1)
+    one_job(w, 0, "read", submit=0, start=0, ios=[(0, PAGE)], batch_t0=1, batch_t1=2, end=2)
+    w.ev(0, "gds.wait_begin", job=0)
+    w.ev(10, "gds.wait_end", job=0)
+    w.ev(20, "epoch.end", epoch=1)
+    path = w.save()
+    assert rt.main([path, "--bounce", "--compute", "--json"]) == 0
+    cap = capsys.readouterr()
+    json.loads(cap.out)                          # stdout stays pure JSON
+    stages = [l.strip("\r").split("  ")[0] for l in cap.err.splitlines() if "done in" in l]
+    assert stages == ["[1/6] load trace", "[2/6] replay (GDS)", "[3/6] replay (bounce)",
+                      "[4/6] die balance", "[5/6] compute: read trace",
+                      "[6/6] compute: walk events"]
+    assert rt.main([path, "--quiet"]) == 0
+    assert capsys.readouterr().err == ""
+    run(path)                                    # library use: no progress
+    assert capsys.readouterr().err == ""
