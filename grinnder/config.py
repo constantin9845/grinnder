@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
-from typing import Dict, Any, Literal
+from typing import Dict, Any, List, Literal
 
 
 def _default_threads() -> int:
@@ -88,6 +88,20 @@ class GriNNderConfig:
     #          never programmed twice). --row_order grouped puts the rows of a
     #          partition on fewer pages.
     grad_dedup: bool = False
+
+    # grad_dedup only: right after partitioning (or loading the partition
+    # cache), print which gradient rows and flash pages other partitions add
+    # into, i.e. the read-modify-writes of one backward layer
+    # (grinnder/stats/grad_profile.py). grad_profile_top: rows listed, ranked
+    # by updates; 0 turns the profile off. grad_row_bytes: bytes of one
+    # gradient row (hidden width * 4 for fp32); 0 = row counts only, no
+    # page counts. flash_page_bytes must match the host FTL's page size.
+    # grad_profile_dram_gb: DRAM budgets for the write-back cache table
+    # (needs grad_row_bytes); the size that removes every RMW is always added.
+    grad_profile_top: int = 20
+    grad_row_bytes: int = 0
+    flash_page_bytes: int = 16384
+    grad_profile_dram_gb: List[float] = field(default_factory=lambda: [1.0, 4.0, 16.0])
 
     # Ours only: SSD <-> GPU data path of the FTL reads and writes.
     #   False: NVMe passthrough on the raw device + pinned host buffer.

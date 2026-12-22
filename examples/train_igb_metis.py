@@ -172,6 +172,8 @@ def main():
         gds=bool(args.gds) and args.io_mode == "ours",
         row_order=args.row_order,
         grad_dedup=args.grad_dedup,
+        # one gradient row of a hidden layer, fp32 (for the gradient access profile)
+        grad_row_bytes=args.hidden * (args.heads if args.model == "gat" else 1) * 4,
     )
     print(
         f"\nIO mode: {config.io_mode}"

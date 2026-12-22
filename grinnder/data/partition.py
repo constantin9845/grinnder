@@ -232,6 +232,16 @@ def _effective_row_order(config: GriNNderConfig) -> str:
     return row_order
 
 
+def _wants_grad_profile(config: Optional[GriNNderConfig]) -> bool:
+    """The profile only describes grad_dedup (io_mode='ours')."""
+    return (
+        config is not None
+        and getattr(config, "grad_dedup", False)
+        and getattr(config, "io_mode", "ours") == "ours"
+        and getattr(config, "grad_profile_top", 0) > 0
+    )
+
+
 def _finish_partitioned_graph(
     *,
     num_nodes: int,
@@ -250,9 +260,11 @@ def _finish_partitioned_graph(
     test_mask: Tensor,
     backend: Optional[StorageBackend],
     row_order: str,
+    config: Optional[GriNNderConfig] = None,
 ) -> PartitionedGraph:
     """Common last steps: optional row regrouping, node payload reordering,
-    adjacency upload. x/y/masks come in original node order."""
+    adjacency upload. x/y/masks come in original node order.
+    With config.grad_dedup, also prints the gradient access profile."""
     if row_order == "grouped":
         t0 = time.time()
         perm, adj_csr, boundaries = _group_rows_by_consumers(
@@ -261,6 +273,16 @@ def _finish_partitioned_graph(
         print(f"  Row order: grouped by consumer partitions ({time.time() - t0:.1f}s)")
     elif row_order != "original":
         raise ValueError(f"Unknown row_order {row_order!r} (use 'original' or 'grouped')")
+
+    if _wants_grad_profile(config):
+        # After grouping: rows are counted where they sit on the SSD.
+        from grinnder.stats.grad_profile import print_grad_access_profile
+        print_grad_access_profile(
+            partition_sizes, boundaries, perm=perm, ptr=ptr,
+            top=config.grad_profile_top, row_bytes=config.grad_row_bytes,
+            page_bytes=config.flash_page_bytes,
+            dram_budgets_gb=config.grad_profile_dram_gb,
+        )
 
     x, y, train_mask, val_mask, test_mask = _reorder_graph_payload(
         x, y, train_mask, val_mask, test_mask, perm
@@ -324,6 +346,7 @@ def _graph_from_partition_cache(
     test_mask: Tensor,
     backend: Optional[StorageBackend],
     row_order: str = "original",
+    config: Optional[GriNNderConfig] = None,
 ) -> PartitionedGraph:
     # The cache always holds the original row order; grouping is applied here.
     return _finish_partitioned_graph(
@@ -343,6 +366,7 @@ def _graph_from_partition_cache(
         test_mask=test_mask,
         backend=backend,
         row_order=row_order,
+        config=config,
     )
 
 
@@ -458,7 +482,7 @@ def build_partitioned_graph(
             print(f"Loading partitioned graph cache from {cache_path}")
             return _graph_from_partition_cache(
                 cache, x, y, train_mask, val_mask, test_mask, backend,
-                row_order=_effective_row_order(config),
+                row_order=_effective_row_order(config), config=config,
             )
         print(f"Ignoring incompatible partitioned graph cache at {cache_path}")
 
@@ -586,6 +610,7 @@ def build_partitioned_graph(
         test_mask=test_mask,
         backend=backend,
         row_order=_effective_row_order(config),
+        config=config,
     )
 
 
@@ -629,7 +654,7 @@ def build_partitioned_graph_metis(
             print(f"Loading partitioned graph cache from {cache_path}")
             return _graph_from_partition_cache(
                 cache, x, y, train_mask, val_mask, test_mask, backend,
-                row_order=_effective_row_order(config),
+                row_order=_effective_row_order(config), config=config,
             )
         print(f"Ignoring incompatible partitioned graph cache at {cache_path}")
 
@@ -755,4 +780,5 @@ def build_partitioned_graph_metis(
         test_mask=test_mask,
         backend=backend,
         row_order=_effective_row_order(config),
+        config=config,
     )
