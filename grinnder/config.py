@@ -89,10 +89,10 @@ class GriNNderConfig:
     #          partition on fewer pages.
     grad_dedup: bool = False
 
-    # grad_dedup only: right after partitioning (or loading the partition
-    # cache), print which gradient rows and flash pages other partitions add
-    # into, i.e. the read-modify-writes of one backward layer
-    # (grinnder/stats/grad_profile.py). grad_profile_top: rows listed, ranked
+    # Ours only, either gradient mode: right after partitioning (or loading
+    # the partition cache), print which gradient rows and flash pages other
+    # partitions add into in one backward layer, and what that costs with
+    # grad_dedup (grinnder/stats/grad_profile.py). grad_profile_top: rows listed, ranked
     # by updates; 0 turns the profile off. grad_row_bytes: bytes of one
     # gradient row (hidden width * 4 for fp32); 0 = row counts only, no
     # page counts. flash_page_bytes must match the host FTL's page size.

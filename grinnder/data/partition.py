@@ -233,10 +233,9 @@ def _effective_row_order(config: GriNNderConfig) -> str:
 
 
 def _wants_grad_profile(config: Optional[GriNNderConfig]) -> bool:
-    """The profile only describes grad_dedup (io_mode='ours')."""
+    """Gradient access profile: io_mode='ours', either gradient mode."""
     return (
         config is not None
-        and getattr(config, "grad_dedup", False)
         and getattr(config, "io_mode", "ours") == "ours"
         and getattr(config, "grad_profile_top", 0) > 0
     )
@@ -264,7 +263,7 @@ def _finish_partitioned_graph(
 ) -> PartitionedGraph:
     """Common last steps: optional row regrouping, node payload reordering,
     adjacency upload. x/y/masks come in original node order.
-    With config.grad_dedup, also prints the gradient access profile."""
+    With io_mode='ours', also prints the gradient access profile."""
     if row_order == "grouped":
         t0 = time.time()
         perm, adj_csr, boundaries = _group_rows_by_consumers(
@@ -282,6 +281,7 @@ def _finish_partitioned_graph(
             top=config.grad_profile_top, row_bytes=config.grad_row_bytes,
             page_bytes=config.flash_page_bytes,
             dram_budgets_gb=config.grad_profile_dram_gb,
+            grad_dedup=bool(getattr(config, "grad_dedup", False)),
         )
 
     x, y, train_mask, val_mask, test_mask = _reorder_graph_payload(

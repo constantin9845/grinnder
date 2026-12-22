@@ -1,4 +1,9 @@
-"""Gradient access profile for grad_dedup, from the partition boundaries alone.
+"""Gradient access profile, from the partition boundaries alone.
+
+The rows each partition updates for others are the same in both gradient
+modes. By default (sum on read) a row with k updates is stored k+1 times and
+the owner reads and adds all copies. The page and DRAM counts below describe
+--grad_dedup (sum on write):
 
 With --grad_dedup every partition adds its input gradient into the owners'
 gradient tensors (HostBuffer._accumulate_rmw). The owner writes all of its own
@@ -238,10 +243,12 @@ def format_grad_access_profile(
     row_bytes: int = 0,
     page_bytes: int = 0,
     dram: Optional[Dict[str, Any]] = None,
+    grad_dedup: Optional[bool] = None,
 ) -> str:
     """Report of grad_access_profile(): totals, distributions, per partition
     (sorted by updates), the `top` rows with the most updates, and the
-    DRAM cache table when `dram` (dram_cache_profile()) is given."""
+    DRAM cache table when `dram` (dram_cache_profile()) is given.
+    grad_dedup: the run's gradient mode, named in the header (None: not shown)."""
     k_list: List[np.ndarray] = prof["k"]
     P = len(k_list)
     rpp = prof["rows_per_page"]
@@ -252,10 +259,16 @@ def format_grad_access_profile(
     hot_rows = int((k_all > 0).sum())
 
     L: List[str] = []
-    head = "Gradient access profile (grad_dedup; updates by other partitions, per backward layer)"
+    L.append("Gradient access profile (updates by other partitions, per backward layer)")
+    if grad_dedup is True:
+        L.append("  this run: --grad_dedup (sum on write): every page update below is a "
+                 "read-modify-write")
+    elif grad_dedup is False:
+        L.append("  this run: default (sum on read): a row with k updates is stored k+1 times "
+                 "and read k+1 times by its owner;")
+        L.append("  the page and DRAM sections show what --grad_dedup (sum on write) would do")
     if rpp:
-        head += f"\n  {row_bytes} B rows, {rpp} rows per {page_bytes // 1024} KiB flash page"
-    L.append(head)
+        L.append(f"  {row_bytes} B rows, {rpp} rows per {page_bytes // 1024} KiB flash page")
     L.append(f"  rows: {n_rows:,}, updated by another partition: {hot_rows:,} "
              f"({hot_rows / max(1, n_rows):.1%}), row updates: {row_upd:,} "
              f"(max {int(k_all.max()) if n_rows else 0} partitions on one row)")
@@ -373,6 +386,7 @@ def print_grad_access_profile(
     row_bytes: int = 0,
     page_bytes: int = 16384,
     dram_budgets_gb: Sequence[float] = (1.0, 4.0, 16.0),
+    grad_dedup: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Compute and print the profile; returns grad_access_profile()'s result.
     row_bytes = 0 (or not dividing page_bytes) prints rows only, no pages
@@ -394,6 +408,6 @@ def print_grad_access_profile(
             budgets.append(peak)
         dram = dram_cache_profile(prof, page_bytes, budgets)
     print(format_grad_access_profile(prof, boundaries, perm, ptr, top, row_bytes,
-                                     page_bytes, dram))
+                                     page_bytes, dram, grad_dedup))
     print(f"  (gradient profile: {time.time() - t0:.1f}s)")
     return prof
