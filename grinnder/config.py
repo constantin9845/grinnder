@@ -93,14 +93,8 @@ class GriNNderConfig:
     #   False: NVMe passthrough on the raw device + pinned host buffer.
     #   True:  cuFile batch I/O (GPUDirect Storage), with the C++
     #          workarounds the real GDS path needs.
-    # Set it with --gds 0|1|2 in the training scripts; nothing else decides it.
+    # Set it with --gds 0|1 in the training scripts; nothing else decides it.
     gds: bool = False
-    # Ours + gds only (--gds 2): cuFile forced into compat mode
-    # (CUFILE_FORCE_COMPAT_MODE=true: POSIX I/O through cuFile's host bounce
-    # buffers) and the real-GDS workarounds off. Same cuFile calls, batches and
-    # trace events as --gds 1 (minus gds.lock), but much faster on FEMU, for
-    # recording traces for scripts/replay_trace.py. Not a GDS performance run.
-    gds_compat: bool = False
 
     # System
     device: str = "cuda:0"

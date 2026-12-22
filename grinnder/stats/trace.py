@@ -16,12 +16,11 @@ Events
     begin / end               key: every TimeBreakdown timer (ftl.*, ssd.*, compute.*, ...)
     partition                 phase, layer, pid: start of one partition's step
     job                       job id + what it is for (gather / partition / gradient / write, pid, ...)
-  C++, cuFile path only (--gds 1, or --gds 2 = cuFile in compat mode):
+  C++, GDS path only (--gds 1):
     gds.submit       caller   job, op (read|write), runs, ios, bytes
     gds.job_start    worker   job, ready_wait_ns (GPU work the job had to wait for)
     gds.ios          worker   job, ios, bytes (writes: I/O list built on the worker)
-    gds.lock         worker   job, wait_ns (wait for other jobs' batches, global batch
-                              lock; --gds 1 only, the lock is off with --gds 2)
+    gds.lock         worker   job, wait_ns (wait for other jobs' batches, global batch lock)
     gds.batch_submit worker   job, batch, first_io, n
     gds.io_done      worker   job, batch, io, dev_off, bytes, ok (completion order)
     gds.batch_done   worker   job, batch, done
@@ -29,10 +28,8 @@ Events
     gds.job_end      worker   job, ok
     gds.wait_begin / gds.wait_end   caller blocked on job
 
-Only the cuFile path has I/O events; with --gds 0 the trace has the Python
+Only the GDS path has I/O events; with --gds 0 the trace has the Python
 events plus gds.wait_begin / gds.wait_end (the NVMe jobs share the wait).
---gds 2 records the same events as --gds 1 (except gds.lock), much faster on
-FEMU; use it to record traces for scripts/replay_trace.py.
 """
 
 from __future__ import annotations

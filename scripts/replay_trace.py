@@ -1,11 +1,7 @@
 #!/usr/bin/env python3
-"""Replay one --trace epoch (io_mode=ours, --gds 1 or 2) on a flash die model.
+"""Replay one --trace epoch (io_mode=ours, --gds 1) on a flash die model.
 
     python scripts/replay_trace.py time_breakdown_trace_epoch1.jsonl
-
-Record the trace with --gds 2 (cuFile in compat mode): same I/O events, much
-faster to record on FEMU; the replay ignores gds.lock, the only event --gds 2
-does not write.
 
 Estimates the epoch as if GDS ran at device speed. No measured I/O time is
 used: GDS on FEMU is far slower than real hardware, so every GDS wait in the
@@ -772,9 +768,8 @@ def _run(a: argparse.Namespace, p: Params) -> int:
         # --gds 0 (NVMe passthrough) shares the wait function, so its traces
         # have gds.wait_begin / gds.wait_end but no submit or I/O events.
         print("error: this trace has no gds.submit / gds.io_done events, so there are no SSD "
-              "I/Os to replay. It was recorded without --io_mode ours --gds 1 or 2 (with "
-              "--gds 0 only the waits are logged). Record it again with --io_mode ours "
-              "--gds 2 --trace (cuFile compat mode, faster) or --gds 1 --trace.",
+              "I/Os to replay. It was recorded without --io_mode ours --gds 1 (with --gds 0 "
+              "only the waits are logged). Record it again with --io_mode ours --gds 1 --trace.",
               file=sys.stderr)
         return 1
     try:

@@ -75,8 +75,7 @@ class Trainer:
         # io_mode: 'ours' = host FTL, targeted SSD <-> GPU; 'base' = original
         # GriNNder (partition files, DRAM partition cache).
         self.backend = (
-            StorageBackend(config.storage_dir, io_mode=config.io_mode, gds=config.gds,
-                           gds_compat=config.gds_compat)
+            StorageBackend(config.storage_dir, io_mode=config.io_mode, gds=config.gds)
             if config.mode == "grinnder"
             else None
         )
@@ -88,7 +87,6 @@ class Trainer:
             mode=config.mode,
             io_mode=config.io_mode,
             gds=bool(self.backend is not None and self.backend.gds),
-            gds_compat=bool(self.backend is not None and self.backend.gds_compat),
             row_order=config.row_order,
             grad_dedup=config.grad_dedup,
             pool_size=config.pool_size,

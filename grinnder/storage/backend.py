@@ -38,7 +38,6 @@ class StorageBackend:
         queue_depth: int = 64,
         io_mode: str = "ours",
         gds: bool = False,
-        gds_compat: bool = False,
     ):
         assert io_mode in ("ours", "base"), f"unknown io_mode {io_mode!r}"
         self.io_mode = io_mode
@@ -46,15 +45,9 @@ class StorageBackend:
         # host buffer (False). Base never uses either.
         if gds and io_mode != "ours":
             print("[storage] gds only applies to io_mode=ours; ignored")
-        if gds_compat and not gds:
-            print("[storage] gds_compat only applies with gds on; ignored")
         self.gds = bool(gds) and io_mode == "ours"
-        # cuFile in compat mode, real-GDS workarounds off (config.gds_compat)
-        self.gds_compat = self.gds and bool(gds_compat)
         if io_mode == "ours":
-            # Before the first cuFile call (kvikio import, FTL register_fd):
-            # cuFile reads CUFILE_FORCE_COMPAT_MODE when its driver opens.
-            self._set_gds_mode(self.gds, self.gds_compat)
+            self._set_gds_mode(self.gds)
         self._storage_dir = ensure_dir(storage_dir)
 
         # GPU <-> Storage: kvikio required
@@ -88,9 +81,7 @@ class StorageBackend:
         self.host_ftl = FTL(gds=self.gds) if io_mode == "ours" else None
         if io_mode == "ours":
             print("[storage] ours I/O path: "
-                  + ("cuFile batch, compat mode (trace recording, not real GDS)"
-                     if self.gds_compat
-                     else "GDS (cuFile batch)" if self.gds
+                  + ("GDS (cuFile batch)" if self.gds
                      else "NVMe passthrough + pinned host buffer"))
 
         # file_id -> job id of an async GPU write still in flight (ours only)
@@ -102,22 +93,12 @@ class StorageBackend:
         self._staging: Optional[list] = None
 
     @staticmethod
-    def _set_gds_mode(gds: bool, compat: bool = False) -> None:
-        """Pass the GDS choice (config.gds / config.gds_compat, i.e. --gds) to
-        cuFile and the C++ side. The C++ real-GDS workarounds are on only for
-        real GDS (--gds 1). Compat (--gds 2) forces cuFile's compat mode with
-        CUFILE_FORCE_COMPAT_MODE, which only takes effect if it is set before
-        cuFile's driver opens, so call this before any cuFile use.
-        GRINNDER_GDS_DIRECT is no longer read."""
+    def _set_gds_mode(gds: bool) -> None:
+        """Pass the GDS choice (config.gds / --gds) to the C++ side, which
+        applies the real-GDS workarounds when it is on. This is the only
+        switch; GRINNDER_GDS_DIRECT is no longer read."""
         if os.environ.get("GRINNDER_GDS_DIRECT"):
-            print("[storage] GRINNDER_GDS_DIRECT is ignored; use --gds 0|1|2")
-        forced = os.environ.get("CUFILE_FORCE_COMPAT_MODE", "").strip().lower() == "true"
-        if compat:
-            os.environ["CUFILE_FORCE_COMPAT_MODE"] = "true"
-        elif gds and forced:
-            print("[storage] warning: CUFILE_FORCE_COMPAT_MODE=true puts cuFile in compat "
-                  "mode, but --gds 1 expects real GDS (its workarounds stay on). "
-                  "Unset it, or use --gds 2 for compat mode.")
+            print("[storage] GRINNDER_GDS_DIRECT is ignored; use --gds 0|1")
         try:
             from grinnder._C import set_gds_direct, get_gds_direct
         except ImportError as e:
@@ -125,9 +106,8 @@ class StorageBackend:
                 "grinnder._C has no set_gds_direct: rebuild the C++ extension "
                 "(pip install -e . --no-build-isolation)"
             ) from e
-        direct = bool(gds) and not compat
-        set_gds_direct(direct)
-        assert get_gds_direct() == direct
+        set_gds_direct(bool(gds))
+        assert get_gds_direct() == bool(gds)
 
     @property
     def uses_ftl(self) -> bool:
