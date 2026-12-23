@@ -110,6 +110,13 @@ class GriNNderConfig:
     # Set it with --gds 0|1 in the training scripts; nothing else decides it.
     gds: bool = False
 
+    # Adjacency (mode='grinnder', both io_modes): the Trainer writes every
+    # partition's CSR to the SSD at startup and reads it from there on every
+    # use. release_host_adjacency=True then drops the graph's in-RAM copy
+    # (graph.adj_csr[pid] becomes None), so that graph cannot feed another
+    # Trainer; set False to build several Trainers from one graph.
+    release_host_adjacency: bool = True
+
     # System
     device: str = "cuda:0"
     pool_size: int = 2  # Double buffering

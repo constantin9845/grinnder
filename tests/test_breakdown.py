@@ -121,7 +121,9 @@ def test_timer_keys_in_code_exist():
     assert used <= KEYS, sorted(used - KEYS)
 
     dynamic = (
-        [f"ssd.read.{k}.{w}" for k in ("partition", "gradient") for w in ("submit", "wait")]
+        [f"ssd.read.{k}.{w}" for k in ("partition", "gradient", "adjacency")
+         for w in ("submit", "wait")]
+        + ["ssd.host.read.adjacency", "transfer.h2d.adjacency"]
         + [f"ssd.write.{k}.{w}" for k in ("activation", "gradient") for w in ("submit", "wait")]
         + [f"transfer.d2h.{k}" for k in ("activation", "gradient")]
         + [f"transfer.h2d.{k}" for k in ("features", "gradient")]

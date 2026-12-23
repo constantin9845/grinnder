@@ -169,6 +169,8 @@ def run_trial(
             storage_dir=str(storage_path),
             host_memory_budget_gb=args.host_memory_budget_gb,
             runtime_safety_margin_gb=args.runtime_safety_margin_gb,
+            # Every trial builds its Trainer from the same graph.
+            release_host_adjacency=False,
         )
         model = build_model(model_name, graph, args, hidden).to(args.device)
         model.load_state_dict(copy.deepcopy(initial_state))

@@ -25,6 +25,7 @@ from grinnder.autograd.checkpoint import ScatteredCheckpoint, HongtuCheckpoint
 
 from grinnder.cache.partition_cache import PartitionCache
 from grinnder.engine.streams import StreamManager
+from grinnder.storage.adjacency import AdjacencyStore
 from grinnder.storage.backend import StorageBackend
 from grinnder.utils import compute_micro_f1
 from grinnder.stats import stat, trace
@@ -79,6 +80,21 @@ class Trainer:
             if config.mode == "grinnder"
             else None
         )
+
+        # Adjacency on the SSD (grinnder mode, both io_modes). Written before
+        # anything else, so in ours it takes the first FTL pages.
+        self.adjacency: Optional[AdjacencyStore] = None
+        if self.backend is not None:
+            t0 = time.perf_counter()
+            self.adjacency = AdjacencyStore(self.backend, graph.adj_csr)
+            print(
+                f"[adjacency] {graph.num_parts} partitions, "
+                f"{self.adjacency.nbytes / float(1024**3):.2f} GiB written to storage "
+                f"(io_mode={config.io_mode}) in {time.perf_counter() - t0:.1f}s",
+                flush=True,
+            )
+            if config.release_host_adjacency:
+                graph.adj_csr = [None] * graph.num_parts
 
         # CUDA streams
         self.streams = StreamManager(pool_size=config.pool_size, device=config.device)
@@ -271,10 +287,13 @@ class Trainer:
             for boundary in boundaries:
                 total += cls._tensor_nbytes(boundary)
 
-        for rowptr, col, value in graph.adj_csr:
-            total += cls._tensor_nbytes(rowptr)
-            total += cls._tensor_nbytes(col)
-            total += cls._tensor_nbytes(value)
+        # Only an adjacency still held in RAM (release_host_adjacency=False,
+        # or hongtu); one on the SSD costs no host memory.
+        for adj in graph.adj_csr:
+            if adj is None:
+                continue
+            for array in adj:
+                total += cls._tensor_nbytes(array)
 
         return total
 
@@ -436,19 +455,31 @@ class Trainer:
             )
 
     def _get_adj(self, pid: int):
-        """Get SparseTensor adjacency for partition pid."""
+        """Get SparseTensor adjacency for partition pid: read from the SSD
+        (grinnder mode), else copied from the graph's in-RAM CSR (hongtu)."""
         from torch_sparse import SparseTensor
 
-        rowptr, col, value = self.graph.adj_csr[pid]
+        sizes = (self.graph.partition_sizes[pid], self.graph.expanded_sizes[pid])
+        if self.adjacency is not None:
+            rowptr, col, value = self.adjacency.load(pid, self.device)
+            return SparseTensor(
+                rowptr=rowptr, col=col, value=value,
+                sparse_sizes=sizes, is_sorted=True,
+            )
+
+        adj = self.graph.adj_csr[pid]
+        if adj is None:
+            raise RuntimeError(
+                f"Partition {pid}'s adjacency was released from RAM by an earlier "
+                "grinnder-mode Trainer (release_host_adjacency=True)."
+            )
+        rowptr, col, value = adj
         with stat.timed("transfer.h2d.adjacency"):
             return SparseTensor(
                 rowptr=rowptr.to(self.device),
                 col=col.to(self.device),
                 value=value.to(self.device) if value is not None else None,
-                sparse_sizes=(
-                    self.graph.partition_sizes[pid],
-                    self.graph.expanded_sizes[pid],
-                ),
+                sparse_sizes=sizes,
                 is_sorted=True,
             )
 

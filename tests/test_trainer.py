@@ -86,6 +86,30 @@ class TestTrainerInit:
         assert len(trainer.device_features) == 2  # layers 0, 1
         assert len(trainer.activations) == 2
 
+    def test_adjacency_moves_to_storage(self, partitioned_graph, tmp_path):
+        """grinnder mode keeps the CSR on the SSD and drops the RAM copy."""
+        expected = [tuple(t.clone() for t in adj) for adj in partitioned_graph.adj_csr]
+        config = _grinnder_config(tmp_path)
+        model = GCN(16, 32, 4, num_layers=2).cuda()
+        trainer = Trainer(model, partitioned_graph, config)
+
+        assert trainer.adjacency is not None
+        assert all(adj is None for adj in partitioned_graph.adj_csr)
+        for pid, (rowptr, col, value) in enumerate(expected):
+            adj = trainer._get_adj(pid)
+            got_rowptr, got_col, got_value = adj.csr()
+            assert torch.equal(got_rowptr.cpu(), rowptr)
+            assert torch.equal(got_col.cpu(), col)
+            assert torch.equal(got_value.cpu(), value)
+
+    def test_keep_host_adjacency_allows_second_trainer(self, partitioned_graph, tmp_path):
+        config = _grinnder_config(tmp_path)
+        config.release_host_adjacency = False
+        for _ in range(2):
+            model = GCN(16, 32, 4, num_layers=2).cuda()
+            Trainer(model, partitioned_graph, config)
+        assert all(adj is not None for adj in partitioned_graph.adj_csr)
+
     def test_prefill_features(self, partitioned_graph, tmp_path):
         config = _grinnder_config(tmp_path)
         model = GCN(16, 32, 4, num_layers=2).cuda()

@@ -46,7 +46,11 @@ TREE: Dict[str, tuple] = {
         "read.gradient.submit", "read.gradient.wait",
         "write.activation.submit", "write.activation.wait",
         "write.gradient.submit", "write.gradient.wait",
+        # per-partition CSR, read on every use (ours: SSD -> GPU)
+        "read.adjacency.submit", "read.adjacency.wait",
         "host.read", "host.write",
+        # base: CSR files read into the pinned staging buffers
+        "host.read.adjacency",
         # base: partition files read only for another partition's boundary
         # rows (gather / regather), input features vs hidden activations
         "host.read.neighbor_features", "host.read.neighbor_activations",

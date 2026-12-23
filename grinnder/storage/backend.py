@@ -199,12 +199,7 @@ class StorageBackend:
             self.wait(self._io_engine.submit_write(path, src.cpu(), 0, 0), key=wait_key)
             return
 
-        if self._staging is None:
-            # Pinned allocations are page aligned, as O_DIRECT requires.
-            self._staging = [
-                torch.empty(self._BASE_STAGING_BYTES, dtype=torch.uint8, pin_memory=True)
-                for _ in range(2)
-            ]
+        staging = self._staging_buffers()
         chunk = self._BASE_STAGING_BYTES
         pending: list = [None, None]
         for i, off in enumerate(range(0, nbytes, chunk)):
@@ -212,7 +207,7 @@ class StorageBackend:
             if pending[slot] is not None:
                 self.wait(pending[slot], key=wait_key)  # staging buffer free again
             n = min(chunk, nbytes - off)
-            buf = self._staging[slot]
+            buf = staging[slot]
             with stat.timed("transfer.staging"):  # GPU -> pinned staging
                 with torch.cuda.stream(stream):
                     buf[:n].copy_(src[off:off + n], non_blocking=True)
@@ -221,6 +216,95 @@ class StorageBackend:
             pending[slot] = self._io_engine.submit_write(path, buf, off, n)
         for h in pending:
             self.wait(h, key=wait_key)
+
+    def _staging_buffers(self) -> list:
+        """Base: the two reusable pinned staging buffers (allocated on first
+        use). Every user waits for its transfers before returning, so they are
+        never shared by two transfers at once."""
+        if self._staging is None:
+            # Pinned allocations are page aligned, as O_DIRECT requires.
+            self._staging = [
+                torch.empty(self._BASE_STAGING_BYTES, dtype=torch.uint8, pin_memory=True)
+                for _ in range(2)
+            ]
+        return self._staging
+
+    # ------------------------------------------------------------------
+    # Storage -> GPU, whole tensors, both I/O modes (adjacency)
+    # ------------------------------------------------------------------
+
+    def read_to_gpu(self, reads: Iterable[Tuple[str, Tensor]], kind: str = "adjacency") -> None:
+        """Read whole stored tensors into CUDA tensors and wait for them.
+
+        reads: (file_id, out) pairs. out is contiguous, on the GPU, and as
+        many bytes as were stored under file_id (host_write).
+        ours: SSD -> GPU over the FTL's page runs (GDS or NVMe passthrough
+              with its small pinned window), no host copy. All reads are
+              submitted before the first wait.
+        base: file -> pinned staging -> GPU in 64 MiB chunks; the H2D copy
+              of one chunk runs while the next chunk is read.
+        kind names the breakdown keys: ssd.read.<kind>.submit/wait (ours),
+        ssd.host.read.<kind> and transfer.h2d.<kind> (base).
+        """
+        reads = list(reads)
+        for _, out in reads:
+            assert out.is_cuda and out.is_contiguous(), "read_to_gpu needs contiguous CUDA tensors"
+        if not self.uses_ftl:
+            for file_id, out in reads:
+                self._base_read_to_gpu(file_id, out, kind)
+            return
+
+        ftl = self.host_ftl
+        jobs = []
+        for file_id, out in reads:
+            with stat.timed("ftl.runs.build"):
+                runs_t = torch.tensor(
+                    ftl.get_tensor_io_runs(file_id), dtype=torch.int64
+                ).reshape(-1, 3)
+            if runs_t.size(0) == 0:
+                continue
+            with stat.timed(f"ssd.read.{kind}.submit"):
+                if ftl.gds:
+                    job = ftl._ops.gather_partitions_direct_raw_async(
+                        ftl.cuFD, out, runs_t, ftl.sector_size)
+                else:
+                    job = ftl._ops.gather_partitions_nvme_async(
+                        ftl.device_fd, out, runs_t, ftl.sector_size)
+            if trace.recording and job is not None:
+                trace.event("job", job=job, what=kind, file=file_id, runs=runs_t.size(0))
+            jobs.append(job)
+        # The data is in `out` once gather_wait returns (no CUDA stream
+        # tracks these reads).
+        with stat.timed(f"ssd.read.{kind}.wait"):
+            for job in jobs:
+                ftl._ops.gather_wait(job)
+
+    def _base_read_to_gpu(self, file_id: str, out: Tensor, kind: str) -> None:
+        dst = out.detach().view(-1).view(torch.uint8)
+        nbytes = dst.numel()
+        if nbytes == 0:
+            return
+        path = self._path(file_id)
+        stream = torch.cuda.current_stream(out.device)
+        staging = self._staging_buffers()
+        chunk = self._BASE_STAGING_BYTES
+        copied: list = [None, None]   # per slot: event of its last H2D copy
+        for i, off in enumerate(range(0, nbytes, chunk)):
+            slot = i % 2
+            if copied[slot] is not None:
+                with stat.timed(f"transfer.h2d.{kind}"):
+                    copied[slot].synchronize()   # staging buffer free again
+            n = min(chunk, nbytes - off)
+            buf = staging[slot]
+            # Chunks start at multiples of 64 MiB, so file offsets stay aligned.
+            self.wait(self._io_engine.submit_read(path, buf, off, n), key=f"ssd.host.read.{kind}")
+            with stat.timed(f"transfer.h2d.{kind}"):
+                dst[off:off + n].copy_(buf[:n], non_blocking=True)
+                event = torch.cuda.Event()
+                event.record(stream)
+            copied[slot] = event
+        with stat.timed(f"transfer.h2d.{kind}"):
+            stream.synchronize()
 
     def wait_gpu_writes(
         self,

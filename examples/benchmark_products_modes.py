@@ -185,6 +185,8 @@ def run_trial(
             device=args.device,
             storage_dir=storage_ctx.name,
             host_memory_budget_gb=args.host_memory_budget_gb,
+            # Every trial builds its Trainer from the same graph.
+            release_host_adjacency=False,
         )
         model = GCN(
             graph.feat_dim,
