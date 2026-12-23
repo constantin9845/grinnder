@@ -33,6 +33,10 @@ class AdjacencyStore:
         self._backend = backend
         self._meta: List[Tuple[_ArrayMeta, ...]] = []
         self.nbytes = 0
+        # Largest single partition: the biggest read, and the GPU peak of the
+        # adjacency (before torch_sparse adds its backward index arrays).
+        self.largest_nbytes = 0
+        self.largest_pid = 0
         for pid, adj in enumerate(adj_csr):
             if adj is None:
                 raise ValueError(
@@ -42,6 +46,7 @@ class AdjacencyStore:
                     "Trainers."
                 )
             entry = []
+            part_nbytes = 0
             for name, array in zip(CSR_PARTS, adj):
                 if array is None:
                     entry.append(None)
@@ -51,8 +56,11 @@ class AdjacencyStore:
                     handle = backend.host_write(array, self.file_id(name, pid))
                     backend.wait(handle)   # base: io_uring handle; ours: None
                 entry.append((array.numel(), array.dtype))
-                self.nbytes += array.numel() * array.element_size()
+                part_nbytes += array.numel() * array.element_size()
             self._meta.append(tuple(entry))
+            self.nbytes += part_nbytes
+            if part_nbytes > self.largest_nbytes:
+                self.largest_nbytes, self.largest_pid = part_nbytes, pid
 
     @staticmethod
     def file_id(name: str, pid: int) -> str:

@@ -90,7 +90,9 @@ class Trainer:
             print(
                 f"[adjacency] {graph.num_parts} partitions, "
                 f"{self.adjacency.nbytes / float(1024**3):.2f} GiB written to storage "
-                f"(io_mode={config.io_mode}) in {time.perf_counter() - t0:.1f}s",
+                f"(io_mode={config.io_mode}), largest partition "
+                f"{self.adjacency.largest_nbytes / float(1024**2):.1f} MiB "
+                f"(pid {self.adjacency.largest_pid}), in {time.perf_counter() - t0:.1f}s",
                 flush=True,
             )
             if config.release_host_adjacency:

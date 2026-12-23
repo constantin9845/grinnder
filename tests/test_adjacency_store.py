@@ -45,8 +45,10 @@ def test_writes_each_array_once_and_counts_bytes():
     assert sorted(backend.store) == sorted(
         f"adj_{name}_p{pid}" for pid in range(2) for name in ("rowptr", "col", "value")
     )
-    expected = sum(t.numel() * t.element_size() for part in adj for t in part)
-    assert store.nbytes == expected
+    per_part = [sum(t.numel() * t.element_size() for t in part) for part in adj]
+    assert store.nbytes == sum(per_part)
+    assert store.largest_nbytes == max(per_part)
+    assert store.largest_pid == 0
     assert store.num_parts == 2
 
 
