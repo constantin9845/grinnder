@@ -179,7 +179,7 @@ class PPA:
 
 
 class FTL:
-    def __init__(self, device="/dev/nvme0n1", row_size=4096, gds=False):
+    def __init__(self, device="/dev/nvme0n1", row_size=4096, gds=False, gds_emulate=False):
 
         '''
             1 sector = 512 B
@@ -274,7 +274,12 @@ class FTL:
 
         self._ops = _load_ops()
         self.device_fd = self.open_device(device)
-        self.cuFD = self._ops.register_fd(self.device_fd) if self._ops is not None else None
+        if gds and gds_emulate:
+            # --gds 2: the cuFile functions do NVMe ioctls on the raw fd, so
+            # there is no cuFile handle (see set_gds_emulate)
+            self.cuFD = self.device_fd
+        else:
+            self.cuFD = self._ops.register_fd(self.device_fd) if self._ops is not None else None
 
     def get_flash_layout(self, device):
         return {

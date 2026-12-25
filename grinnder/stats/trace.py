@@ -17,7 +17,7 @@ Events
     partition                 phase, layer, pid: start of one partition's step
     job                       job id + what it is for (gather / partition / gradient / write /
                               adjacency, pid or file, ...)
-  C++, GDS path only (--gds 1, or --gds 2 = the same path in cuFile compat mode):
+  C++, GDS path only (--gds 1, or --gds 2 = the same events, I/O done with NVMe ioctls):
     gds.submit       caller   job, op (read|write), runs, ios, bytes
     gds.job_start    worker   job, ready_wait_ns (GPU work the job had to wait for)
     gds.ios          worker   job, ios, bytes (writes: I/O list built on the worker)

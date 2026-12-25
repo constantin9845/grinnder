@@ -38,7 +38,7 @@ class StorageBackend:
         queue_depth: int = 64,
         io_mode: str = "ours",
         gds: bool = False,
-        gds_compat: bool = False,
+        gds_emulate: bool = False,
     ):
         assert io_mode in ("ours", "base"), f"unknown io_mode {io_mode!r}"
         self.io_mode = io_mode
@@ -46,14 +46,14 @@ class StorageBackend:
         # host buffer (False). Base never uses either.
         if gds and io_mode != "ours":
             print("[storage] gds only applies to io_mode=ours; ignored")
-        if gds_compat and not gds:
-            print("[storage] gds_compat only applies with gds on; ignored")
+        if gds_emulate and not gds:
+            print("[storage] gds_emulate only applies with gds on; ignored")
         self.gds = bool(gds) and io_mode == "ours"
-        # Same cuFile path as gds, but through cuFile's host bounce buffers
-        self.gds_compat = self.gds and bool(gds_compat)
+        # Same batches and trace events as gds, but NVMe ioctls + a pinned
+        # host buffer instead of cuFile
+        self.gds_emulate = self.gds and bool(gds_emulate)
         if io_mode == "ours":
-            # Before the first cuFile call (FTL register_fd)
-            self._set_gds_mode(self.gds, self.gds_compat)
+            self._set_gds_mode(self.gds, self.gds_emulate)
         self._storage_dir = ensure_dir(storage_dir)
 
         # GPU <-> Storage: kvikio required
@@ -84,10 +84,13 @@ class StorageBackend:
         
         # ours: host FTL on the raw device. base: plain files under storage_dir,
         # the raw device is never touched.
-        self.host_ftl = FTL(gds=self.gds) if io_mode == "ours" else None
+        self.host_ftl = (
+            FTL(gds=self.gds, gds_emulate=self.gds_emulate) if io_mode == "ours" else None
+        )
         if io_mode == "ours":
             print("[storage] ours I/O path: "
-                  + ("GDS compat mode (cuFile batch + host bounce buffer)" if self.gds_compat
+                  + ("emulated GDS (cuFile-style batches over NVMe ioctls + pinned host buffer)"
+                     if self.gds_emulate
                      else "GDS (cuFile batch)" if self.gds
                      else "NVMe passthrough + pinned host buffer"))
 
@@ -99,42 +102,26 @@ class StorageBackend:
         # base: pinned staging buffers for GPU -> file writes (allocated on first use)
         self._staging: Optional[list] = None
 
-    # An ours backend was already set up in this process, so cuFile's driver is
-    # open and its compat setting can no longer change.
-    _cufile_opened = False
-
-    @classmethod
-    def _set_gds_mode(cls, gds: bool, compat: bool = False) -> None:
-        """Apply the GDS choice (config.gds / config.gds_compat, i.e. --gds).
-
-        gds goes to the C++ side, which applies the real-GDS workarounds when
-        it is on. compat (--gds 2) only forces cuFile into compat mode; the
-        C++ side is the same as for --gds 1, workarounds included. cuFile reads
-        CUFILE_FORCE_COMPAT_MODE when its driver opens, so call this before any
-        cuFile use. GRINNDER_GDS_DIRECT is no longer read."""
+    @staticmethod
+    def _set_gds_mode(gds: bool, emulate: bool = False) -> None:
+        """Pass the GDS choice (config.gds / config.gds_emulate, i.e. --gds) to
+        the C++ side. gds turns on the cuFile path's workarounds and batch
+        lock; emulate (--gds 2) keeps all of that but does the I/O with NVMe
+        ioctls. GRINNDER_GDS_DIRECT is no longer read."""
         if os.environ.get("GRINNDER_GDS_DIRECT"):
             print("[storage] GRINNDER_GDS_DIRECT is ignored; use --gds 0|1|2")
-        forced = os.environ.get("CUFILE_FORCE_COMPAT_MODE", "").strip().lower() == "true"
-        if compat:
-            if cls._cufile_opened and not forced:
-                raise RuntimeError(
-                    "gds_compat (--gds 2) must be set before cuFile is first used, but this "
-                    "process already created a backend without it. Use a new process."
-                )
-            os.environ["CUFILE_FORCE_COMPAT_MODE"] = "true"
-        elif gds and forced:
-            print("[storage] warning: CUFILE_FORCE_COMPAT_MODE=true is set, so --gds 1 goes "
-                  "through host bounce buffers like --gds 2. Unset it for real GDS.")
-        cls._cufile_opened = True
         try:
-            from grinnder._C import set_gds_direct, get_gds_direct
+            from grinnder._C import (
+                get_gds_direct, get_gds_emulate, set_gds_direct, set_gds_emulate,
+            )
         except ImportError as e:
             raise ImportError(
-                "grinnder._C has no set_gds_direct: rebuild the C++ extension "
-                "(pip install -e . --no-build-isolation)"
+                "grinnder._C is missing or older than this code: rebuild the C++ "
+                "extension (pip install -e . --no-build-isolation)"
             ) from e
         set_gds_direct(bool(gds))
-        assert get_gds_direct() == bool(gds)
+        set_gds_emulate(bool(emulate))
+        assert get_gds_direct() == bool(gds) and get_gds_emulate() == bool(emulate)
 
     @property
     def uses_ftl(self) -> bool:

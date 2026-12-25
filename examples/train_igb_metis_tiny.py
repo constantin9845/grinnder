@@ -97,8 +97,8 @@ def main():
                              "(GB). Default: available memory minus safety margin.")
     parser.add_argument("--gds", type=int, default=0, choices=[0, 1, 2],
                         help="Ours only. 1: SSD<->GPU reads/writes via cuFile batch I/O "
-                             "(GPUDirect Storage). 2: same as 1, but cuFile is forced into "
-                             "compat mode (data goes through its host bounce buffers). "
+                             "(GPUDirect Storage). 2: emulates 1 for --trace: same I/Os, "
+                             "batches and events, done with NVMe ioctls instead of cuFile. "
                              "0 (default): NVMe passthrough + pinned host buffer. "
                              "Ignored with --io_mode base.")
     parser.add_argument("--trace", action="store_true",
@@ -163,13 +163,13 @@ def main():
         io_mode=args.io_mode,
         cache_size_gb=cache_size_gb,
         gds=bool(args.gds) and args.io_mode == "ours",
-        gds_compat=args.gds == 2 and args.io_mode == "ours",
+        gds_emulate=args.gds == 2 and args.io_mode == "ours",
         row_order=args.row_order,
     )
     print(
         f"\nIO mode: {config.io_mode}"
         + (f", Cache size: {cache_size_gb:.2f}GB" if config.io_mode == "base" and cache_size_gb else "")
-        + (f", GDS: {'compat' if config.gds_compat else 'on' if config.gds else 'off'}"
+        + (f", GDS: {'emulated' if config.gds_emulate else 'on' if config.gds else 'off'}"
            if config.io_mode == "ours" else "")
         + f", Row order: {config.row_order}"
     )

@@ -57,6 +57,12 @@ int64_t register_fd(int raw_fd);
 void set_gds_direct(bool on);
 bool get_gds_direct();
 
+/* GDS emulation (--gds 2), on top of GDS mode: same batches and trace events, but
+   the I/O uses NVMe ioctls + a pinned host buffer instead of cuFile. While on,
+   pass the raw device fd as dev_handle_ptr. Set before any I/O; off by default. */
+void set_gds_emulate(bool on);
+bool get_gds_emulate();
+
 /* Event trace (--trace): one chronological log of Python events and GDS
    worker events. trace_drain returns and clears (seq, t_ns, tid, name, args_json). */
 void trace_enable(bool on);

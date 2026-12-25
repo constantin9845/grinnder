@@ -15,6 +15,7 @@
 #include <c10/cuda/CUDAGuard.h> 
 #include <cuda_runtime.h>
 #include <cufile.h>
+#include <condition_variable>
 #include <future>
 #include <cstdlib>
 #include <mutex>
@@ -47,6 +48,16 @@ bool get_gds_direct() { return g_gds_direct.load(); }
 static bool gds_direct_mode() {
     return g_gds_direct.load(std::memory_order_relaxed);
 }
+
+// GDS emulation (config.gds_emulate, i.e. --gds 2), used together with GDS
+// mode: same functions, I/O lists, batches, batch lock and trace events, but
+// gpu_write_run_batches moves the data with NVMe ioctls through a pinned host
+// buffer (run_batches_ioctl) instead of cuFile. The "cuFile handle" arguments
+// then hold the raw device fd.
+static std::atomic<bool> g_gds_emulate{false};
+
+void set_gds_emulate(bool on) { g_gds_emulate.store(on); }
+bool get_gds_emulate() { return g_gds_emulate.load(); }
 
 // ---------------------------------------------------------------------------
 // Event trace (--trace).
@@ -655,9 +666,159 @@ static std::mutex g_cufile_batch_mutex;
 static std::unordered_map<int64_t, std::future<void>> g_gpu_write_jobs;
 static int64_t g_gpu_write_next_id = 0;
 
+static int nvme_io_threads();   // defined with the NVMe passthrough transfers below
+
+// --gds 2: the cuFile part of gpu_write_run_batches done with NVMe ioctls.
+// Batches of GPU_WRITE_BATCH I/Os, one batch at a time, one NVMe command per
+// I/O, and the same trace events from the same (calling) thread. Data goes
+// through one pinned host buffer: GPU -> host before a write batch's commands,
+// host -> GPU after a read batch's commands. The caller has set the CUDA device.
+static void run_batches_ioctl(int64_t fd, const std::vector<GpuWriteIo>& ios,
+                              bool is_read, int64_t job) {
+    static constexpr int64_t SECTOR = 512;
+    const char* what = is_read ? "read" : "write";
+
+    // Staging space for the largest batch, and each I/O's place in it.
+    std::vector<int64_t> stage_off(ios.size());
+    int64_t stage_bytes = 0;
+    for (size_t i = 0, used = 0; i < ios.size(); ++i) {
+        if (i % GPU_WRITE_BATCH == 0) used = 0;
+        stage_off[i] = static_cast<int64_t>(used);
+        used += static_cast<size_t>(ios[i].size);
+        stage_bytes = std::max(stage_bytes, static_cast<int64_t>(used));
+    }
+    torch::Tensor stage = torch::empty(
+        {stage_bytes}, torch::TensorOptions().dtype(torch::kUInt8).pinned_memory(true));
+    uint8_t* st = stage.data_ptr<uint8_t>();
+    auto stream = c10::cuda::getStreamFromPool(false);
+
+    // Copies I/Os [first, end) between the GPU and staging and waits. One copy
+    // per span that is back to back in the same GPU tensor.
+    auto copy_batch = [&](size_t first, size_t end) {
+        for (size_t i = first; i < end;) {
+            int64_t len = ios[i].size;
+            size_t j = i + 1;
+            while (j < end && ios[j].base == ios[i].base &&
+                   ios[j].buf_off == ios[i].buf_off + len) {
+                len += ios[j].size;
+                ++j;
+            }
+            uint8_t* gpu = static_cast<uint8_t*>(ios[i].base) + ios[i].buf_off;
+            uint8_t* host = st + stage_off[i];
+            C10_CUDA_CHECK(cudaMemcpyAsync(is_read ? gpu : host, is_read ? host : gpu, len,
+                                           is_read ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToHost,
+                                           stream));
+            i = j;
+        }
+        C10_CUDA_CHECK(cudaStreamSynchronize(stream));
+    };
+
+    // Threads issue the blocking ioctls and hand completions back to this
+    // thread, which logs them in completion order.
+    std::mutex m;
+    std::condition_variable work_cv, done_cv;
+    size_t cursor = 0, limit = 0;   // I/Os [cursor, limit) are waiting for a thread
+    bool stop = false;
+    std::vector<std::pair<size_t, std::string>> done;   // (I/O index, error or "")
+    std::vector<std::thread> threads;
+    struct JoinThreads {   // also on exceptions, before the buffers above go away
+        std::mutex& m;
+        std::condition_variable& cv;
+        bool& stop;
+        std::vector<std::thread>& threads;
+        ~JoinThreads() {
+            {
+                std::lock_guard<std::mutex> lock(m);
+                stop = true;
+            }
+            cv.notify_all();
+            for (auto& t : threads) t.join();
+        }
+    } join_threads{m, work_cv, stop, threads};
+
+    auto worker = [&] {
+        std::unique_lock<std::mutex> lock(m);
+        while (true) {
+            work_cv.wait(lock, [&] { return stop || cursor < limit; });
+            if (stop) return;
+            const size_t i = cursor++;
+            lock.unlock();
+            const GpuWriteIo& io = ios[i];
+            std::string err;
+            try {
+                if (is_read) nvme_read(fd, st + stage_off[i], io.dev_off / SECTOR, io.size, SECTOR);
+                else nvme_write(fd, st + stage_off[i], io.dev_off / SECTOR, io.size, SECTOR);
+            } catch (const std::exception& e) {
+                err = e.what();
+                if (err.empty()) err = "unknown error";
+            }
+            lock.lock();
+            done.emplace_back(i, std::move(err));
+            done_cv.notify_one();
+        }
+    };
+    const size_t nt = std::min<size_t>({static_cast<size_t>(nvme_io_threads()),
+                                        static_cast<size_t>(GPU_WRITE_BATCH), ios.size()});
+    for (size_t t = 0; t < nt; ++t) threads.emplace_back(worker);
+
+    std::string error;
+    for (size_t first = 0; first < ios.size() && error.empty(); first += GPU_WRITE_BATCH) {
+        const size_t n = std::min<size_t>(GPU_WRITE_BATCH, ios.size() - first);
+        const int64_t batch_no = static_cast<int64_t>(first / GPU_WRITE_BATCH);
+        if (trace_on()) {
+            trace_emit("gds.batch_submit",
+                       trace_args({{"job", job}, {"batch", batch_no},
+                                   {"first_io", static_cast<int64_t>(first)},
+                                   {"n", static_cast<int64_t>(n)}}));
+        }
+        if (!is_read) copy_batch(first, first + n);
+        {
+            std::lock_guard<std::mutex> lock(m);
+            cursor = first;
+            limit = first + n;
+        }
+        work_cv.notify_all();
+
+        size_t completed = 0;
+        std::vector<std::pair<size_t, std::string>> got;
+        while (completed < n) {
+            {
+                std::unique_lock<std::mutex> lock(m);
+                done_cv.wait(lock, [&] { return !done.empty(); });
+                got.swap(done);
+            }
+            for (const auto& [idx, err] : got) {
+                const GpuWriteIo& io = ios[idx];
+                if (trace_on()) {
+                    trace_emit("gds.io_done",
+                               trace_args({{"job", job}, {"batch", batch_no},
+                                           {"io", static_cast<int64_t>(idx)},
+                                           {"dev_off", io.dev_off}, {"bytes", io.size},
+                                           {"ok", err.empty() ? 1 : 0}}));
+                }
+                if (!err.empty() && error.empty()) {
+                    error = std::string("GDS emulation (ioctl) ") + what + " failed: dev_off=" +
+                            std::to_string(io.dev_off) + " bytes=" + std::to_string(io.size) +
+                            ": " + err;
+                }
+            }
+            completed += got.size();
+            got.clear();
+        }
+        if (is_read && error.empty()) copy_batch(first, first + n);
+        if (trace_on()) {
+            trace_emit("gds.batch_done",
+                       trace_args({{"job", job}, {"batch", batch_no},
+                                   {"done", static_cast<int64_t>(completed)}}));
+        }
+    }
+    TORCH_CHECK(error.empty(), error);
+}
+
 // Runs every I/O in `ios` (CUFILE_READ or CUFILE_WRITE) through the cuFile
 // batch API, GPU_WRITE_BATCH entries at a time. Shared by GPU writes and gathers.
-// `job` only labels trace events.
+// `job` only labels trace events. With GDS emulation on (--gds 2), `handle` is
+// the raw device fd and run_batches_ioctl does the I/O instead.
 static void gpu_write_run_batches(CUfileHandle_t handle, const std::vector<GpuWriteIo>& ios,
                                   CUfileOpcode_t opcode, int64_t job = -1) {
     if (ios.empty()) return;
@@ -668,6 +829,12 @@ static void gpu_write_run_batches(CUfileHandle_t handle, const std::vector<GpuWr
         batch_lock.lock();
         // Time this job waited for other jobs' batches (global batch lock).
         if (trace_on()) trace_emit("gds.lock", trace_args({{"job", job}, {"wait_ns", mono_ns() - t0}}));
+    }
+
+    if (g_gds_emulate.load(std::memory_order_relaxed)) {
+        run_batches_ioctl(static_cast<int64_t>(reinterpret_cast<uintptr_t>(handle)), ios,
+                          opcode == CUFILE_READ, job);
+        return;
     }
 
     CUfileBatchHandle_t batch;

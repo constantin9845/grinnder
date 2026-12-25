@@ -52,6 +52,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("register_fd", &register_fd, "register fd with CUfile");
   m.def("set_gds_direct", &set_gds_direct, "Turn GDS mode (cuFile batch path) on or off");
   m.def("get_gds_direct", &get_gds_direct, "Whether GDS mode is on");
+  m.def("set_gds_emulate", &set_gds_emulate,
+        "GDS mode with NVMe ioctls instead of cuFile (same batches and trace events)");
+  m.def("get_gds_emulate", &get_gds_emulate, "Whether GDS emulation is on");
   m.def("trace_enable", &trace_enable, "Turn the event trace on or off");
   m.def("trace_enabled", &trace_enabled, "Whether the event trace is on");
   m.def("trace_event", &trace_event, "Record one trace event (name, JSON args)");
