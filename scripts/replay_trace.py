@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay one --trace epoch (io_mode=ours, --gds 1) on a flash die model.
+"""Replay one --trace epoch (io_mode=ours, --gds 1 or 2) on a flash die model.
 
     python scripts/replay_trace.py time_breakdown_trace_epoch1.jsonl
 
@@ -768,8 +768,9 @@ def _run(a: argparse.Namespace, p: Params) -> int:
         # --gds 0 (NVMe passthrough) shares the wait function, so its traces
         # have gds.wait_begin / gds.wait_end but no submit or I/O events.
         print("error: this trace has no gds.submit / gds.io_done events, so there are no SSD "
-              "I/Os to replay. It was recorded without --io_mode ours --gds 1 (with --gds 0 "
-              "only the waits are logged). Record it again with --io_mode ours --gds 1 --trace.",
+              "I/Os to replay. It was recorded without --io_mode ours --gds 1 or 2 (with --gds 0 "
+              "only the waits are logged). Record it again with --io_mode ours --gds 1 --trace "
+              "(or --gds 2).",
               file=sys.stderr)
         return 1
     try:

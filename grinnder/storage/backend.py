@@ -38,6 +38,7 @@ class StorageBackend:
         queue_depth: int = 64,
         io_mode: str = "ours",
         gds: bool = False,
+        gds_compat: bool = False,
     ):
         assert io_mode in ("ours", "base"), f"unknown io_mode {io_mode!r}"
         self.io_mode = io_mode
@@ -45,9 +46,14 @@ class StorageBackend:
         # host buffer (False). Base never uses either.
         if gds and io_mode != "ours":
             print("[storage] gds only applies to io_mode=ours; ignored")
+        if gds_compat and not gds:
+            print("[storage] gds_compat only applies with gds on; ignored")
         self.gds = bool(gds) and io_mode == "ours"
+        # Same cuFile path as gds, but through cuFile's host bounce buffers
+        self.gds_compat = self.gds and bool(gds_compat)
         if io_mode == "ours":
-            self._set_gds_mode(self.gds)
+            # Before the first cuFile call (FTL register_fd)
+            self._set_gds_mode(self.gds, self.gds_compat)
         self._storage_dir = ensure_dir(storage_dir)
 
         # GPU <-> Storage: kvikio required
@@ -81,7 +87,8 @@ class StorageBackend:
         self.host_ftl = FTL(gds=self.gds) if io_mode == "ours" else None
         if io_mode == "ours":
             print("[storage] ours I/O path: "
-                  + ("GDS (cuFile batch)" if self.gds
+                  + ("GDS compat mode (cuFile batch + host bounce buffer)" if self.gds_compat
+                     else "GDS (cuFile batch)" if self.gds
                      else "NVMe passthrough + pinned host buffer"))
 
         # file_id -> job id of an async GPU write still in flight (ours only)
@@ -92,13 +99,33 @@ class StorageBackend:
         # base: pinned staging buffers for GPU -> file writes (allocated on first use)
         self._staging: Optional[list] = None
 
-    @staticmethod
-    def _set_gds_mode(gds: bool) -> None:
-        """Pass the GDS choice (config.gds / --gds) to the C++ side, which
-        applies the real-GDS workarounds when it is on. This is the only
-        switch; GRINNDER_GDS_DIRECT is no longer read."""
+    # An ours backend was already set up in this process, so cuFile's driver is
+    # open and its compat setting can no longer change.
+    _cufile_opened = False
+
+    @classmethod
+    def _set_gds_mode(cls, gds: bool, compat: bool = False) -> None:
+        """Apply the GDS choice (config.gds / config.gds_compat, i.e. --gds).
+
+        gds goes to the C++ side, which applies the real-GDS workarounds when
+        it is on. compat (--gds 2) only forces cuFile into compat mode; the
+        C++ side is the same as for --gds 1, workarounds included. cuFile reads
+        CUFILE_FORCE_COMPAT_MODE when its driver opens, so call this before any
+        cuFile use. GRINNDER_GDS_DIRECT is no longer read."""
         if os.environ.get("GRINNDER_GDS_DIRECT"):
-            print("[storage] GRINNDER_GDS_DIRECT is ignored; use --gds 0|1")
+            print("[storage] GRINNDER_GDS_DIRECT is ignored; use --gds 0|1|2")
+        forced = os.environ.get("CUFILE_FORCE_COMPAT_MODE", "").strip().lower() == "true"
+        if compat:
+            if cls._cufile_opened and not forced:
+                raise RuntimeError(
+                    "gds_compat (--gds 2) must be set before cuFile is first used, but this "
+                    "process already created a backend without it. Use a new process."
+                )
+            os.environ["CUFILE_FORCE_COMPAT_MODE"] = "true"
+        elif gds and forced:
+            print("[storage] warning: CUFILE_FORCE_COMPAT_MODE=true is set, so --gds 1 goes "
+                  "through host bounce buffers like --gds 2. Unset it for real GDS.")
+        cls._cufile_opened = True
         try:
             from grinnder._C import set_gds_direct, get_gds_direct
         except ImportError as e:

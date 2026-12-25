@@ -107,8 +107,13 @@ class GriNNderConfig:
     #   False: NVMe passthrough on the raw device + pinned host buffer.
     #   True:  cuFile batch I/O (GPUDirect Storage), with the C++
     #          workarounds the real GDS path needs.
-    # Set it with --gds 0|1 in the training scripts; nothing else decides it.
+    # Set it with --gds 0|1|2 in the training scripts; nothing else decides it.
     gds: bool = False
+    # Ours + gds only (--gds 2): force cuFile into compat mode, so data goes
+    # through cuFile's host bounce buffers instead of directly SSD <-> GPU.
+    # Everything else is the same as gds alone (--gds 1): cuFile calls,
+    # batches, workarounds, batch lock and trace events.
+    gds_compat: bool = False
 
     # Adjacency (mode='grinnder', both io_modes): the Trainer writes every
     # partition's CSR to the SSD at startup and reads it from there on every

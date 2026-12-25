@@ -247,14 +247,16 @@ def main():
     parser.add_argument("--cache-size", "--cache_size", dest="cache_size", type=str, default=None,
                         help="Base only: DRAM limit for the partition cache, e.g. 16GB, 512MB, 16 "
                              "(GB). Default: available memory minus safety margin.")
-    parser.add_argument("--gds", type=int, default=0, choices=[0, 1],
+    parser.add_argument("--gds", type=int, default=0, choices=[0, 1, 2],
                         help="Ours only. 1: SSD<->GPU reads/writes via cuFile batch I/O "
-                             "(GPUDirect Storage). 0 (default): NVMe passthrough + pinned "
-                             "host buffer. Ignored with --io_mode base.")
+                             "(GPUDirect Storage). 2: same as 1, but cuFile is forced into "
+                             "compat mode (data goes through its host bounce buffers). "
+                             "0 (default): NVMe passthrough + pinned host buffer. "
+                             "Ignored with --io_mode base.")
     parser.add_argument("--trace", action="store_true",
                         help="Write a chronological event log of every epoch to "
                              "<breakdown_json stem>_trace_epoch<N>.jsonl. SSD I/O events "
-                             "(each cuFile batch and I/O completion) only with --gds 1.")
+                             "(each cuFile batch and I/O completion) only with --gds 1 or 2.")
     parser.add_argument("--breakdown_json", type=str, default="time_breakdown.json",
                         help="Where to save the per-epoch time breakdown (SSD / data movement / compute).")
     args = parser.parse_args()
@@ -306,11 +308,13 @@ def main():
         io_mode=args.io_mode,
         cache_size_gb=cache_size_gb,
         gds=bool(args.gds) and args.io_mode == "ours",
+        gds_compat=args.gds == 2 and args.io_mode == "ours",
     )
     print(
         f"\nIO mode: {config.io_mode}"
         + (f", Cache size: {cache_size_gb:.2f}GB" if config.io_mode == "base" and cache_size_gb else "")
-        + (f", GDS: {'on' if config.gds else 'off'}" if config.io_mode == "ours" else "")
+        + (f", GDS: {'compat' if config.gds_compat else 'on' if config.gds else 'off'}"
+           if config.io_mode == "ours" else "")
     )
     print(
         f"\nMode: {config.mode}, Partitions: {config.num_parts}, "
@@ -449,7 +453,7 @@ def main():
         stem = args.breakdown_json[:-5] if args.breakdown_json.endswith(".json") else args.breakdown_json
         trace.start(f"{stem}_trace_epoch{{}}.jsonl")
         if not (args.io_mode == "ours" and args.gds):
-            print("[trace] note: no SSD I/O events without --io_mode ours --gds 1")
+            print("[trace] note: no SSD I/O events without --io_mode ours --gds 1 or 2")
 
     for epoch in range(1, args.epochs + 1):
         t0 = time.time()
