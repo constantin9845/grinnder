@@ -169,6 +169,58 @@ def test_die_balance_counts_repeated_pages_and_busiest_die():
     assert b["distinct_spread_ns"] == R
 
 
+def test_lun_stats_reads_queued_on_one_lun(tmp_path):
+    # 8 one-page reads, all on die 0: latencies R, 2R, ..., 8R
+    w = TraceWriter(tmp_path / "t.jsonl")
+    w.ev(0, "epoch.begin", epoch=1)
+    one_job(w, 0, "read", submit=0, start=0, ios=[(k * 64 * PAGE, PAGE) for k in range(8)],
+            batch_t0=1, batch_t1=10, end=10)
+    w.ev(0, "gds.wait_begin", job=0)
+    w.ev(20, "gds.wait_end", job=0)
+    lun = run(w.save())["lun"]
+    assert set(lun) == {"read"}
+    s = lun["read"]
+    assert s["pages_per_lun"] == [8] + [0] * 63
+    assert (s["cmds"], s["pages_per_cmd"], s["luns_per_cmd"], s["fanout_eff"]) == (8, 1, 1, 1)
+    assert (s["worst_lun_depth"], s["ideal_depth"], s["above_ideal_frac"]) == (1, 1, 0)
+    assert (s["service_ns"], s["self_conflict_ns"], s["other_io_ns"]) == (R, 0, 3.5 * R)
+    assert s["luns_busy_while_active"] == 1
+    assert s["utilization"] == 1 / 64        # epoch = 8R, one LUN busy throughout
+    assert s["in_flight"] == 4.5             # (1 + ... + 8) R / 8R
+
+
+def test_lun_stats_one_command_wider_than_the_ssd():
+    # 8 pages on 4 LUNs: two per LUN, which is also the best possible
+    p = rt.Params(nch=2, nlun=2)
+    m = rt.DieModel(p)
+    assert m.run([rt.Io(0, 0, 8 * PAGE, "read")], 0.0, q=8, c_sub=0.0) == 2 * R
+    s = m.stats["read"].summary(p, elapsed_ns=4 * R)
+    assert s["pages_per_lun"] == [2] * 4
+    assert (s["luns_per_cmd"], s["fanout_eff"]) == (4, 1)
+    assert (s["worst_lun_depth"], s["ideal_depth"], s["above_ideal_frac"]) == (2, 2, 0)
+    assert (s["service_ns"], s["self_conflict_ns"], s["other_io_ns"]) == (R, R, 0)
+    assert s["luns_busy_while_active"] == 4
+    assert s["utilization"] == 0.5           # busy for half of the elapsed time
+
+
+def test_cli_prints_lun_parallelism(tmp_path, capsys):
+    w = TraceWriter(tmp_path / "t.jsonl")
+    w.ev(0, "epoch.begin", epoch=1)
+    one_job(w, 0, "read", submit=0, start=0, ios=[(0, 2 * PAGE)], batch_t0=1, batch_t1=2, end=2)
+    w.ev(0, "gds.wait_begin", job=0)
+    w.ev(10, "gds.wait_end", job=0)
+    assert rt.main([w.save(), "--quiet"]) == 0
+    out = capsys.readouterr().out
+    assert "Read balance (LUN) : min 0 (ch2/lun0), max 1 (ch0/lun0), mean 0.0, max/mean 32.00" in out
+    assert "Reads per channel  : 1 1 0 0 0 0 0 0" in out
+    assert "Read parallelism   : 2.00 pages/cmd on 2.00 LUNs/cmd (fan-out eff 100.0%)" in out
+    assert "  latency split    : service 40.00 + self-conflict 0.00 + other I/O 0.00 us avg " \
+           "(100.0/0.0/0.0%)" in out
+    assert "  LUN concurrency  : 2.00 of 64 LUNs busy on avg while reading (utilization 3.1%)" in out
+    assert "  host in flight   : 1.00 reads on avg (Little's law)" in out
+    assert "Write balance" not in out
+
+
 def test_io_order_restored_from_completion_order():
     job = rt.Job(0, op="read")
     b = job.batch(0)

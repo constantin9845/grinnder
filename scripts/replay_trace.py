@@ -32,6 +32,17 @@ The die-balance section shows where the die-model time comes from: page ops vs
 distinct pages (I/Os touching the same page again), and the busiest die vs the
 same ops spread evenly over all dies (the headroom for placement).
 
+The LUN parallelism section uses the format of FEMU's read statistics (one die =
+one LUN, one command = one I/O after the MDTS split), for reads and for writes:
+    latency split      command reaching the SSD -> last page done: one page
+                       (service), own pages queued on one LUN (self-conflict),
+                       LUN busy with other commands (other I/O)
+    LUN concurrency    LUNs busy on average while the op has commands in flight;
+                       utilization = the same over the whole replayed epoch
+    host in flight     commands in flight on average over the whole epoch
+All I/Os of a job are submitted at once here, so queueing and concurrency are
+higher than FEMU measures for a host that keeps fewer commands in flight.
+
 Options:
     --q 1023               per-queue NVMe depth (I/Os in flight)
     --mdts 131072          max transfer size in bytes; larger I/Os are split
@@ -349,10 +360,54 @@ def all_ios(job: Job, p: Params) -> List[Io]:
     return split_to_mdts(ios, p.mdts)
 
 
+@dataclass
+class LunStats:
+    """LUN use of one op (read or write), added up over the replayed commands.
+    A command is one I/O after the MDTS split; one die = one LUN."""
+    ops: List[int]              # page ops per LUN
+    cmds: int = 0
+    pages: int = 0
+    luns: int = 0               # different LUNs per command
+    ideal_luns: int = 0         # min(pages, all LUNs) per command
+    depth: int = 0              # pages on the command's most loaded LUN
+    ideal_depth: int = 0        # ceil(pages / all LUNs) per command
+    above_ideal: int = 0        # commands with depth > ideal
+    # Command latency (reaches the SSD -> last page done) =
+    #   service (one page) + self_ns (own pages queued on one LUN)
+    #   + other_ns (LUN busy with other commands)
+    service_ns: float = 0.0
+    self_ns: float = 0.0
+    other_ns: float = 0.0
+    busy_ns: float = 0.0        # LUN busy time, summed over LUNs
+    active_ns: float = 0.0      # time with at least one command in flight
+
+    def summary(self, p: Params, elapsed_ns: float) -> dict:
+        n = self.cmds
+        latency = self.service_ns + self.self_ns + self.other_ns
+        return {
+            "pages_per_lun": self.ops,
+            "cmds": n,
+            "pages": self.pages,
+            "pages_per_cmd": self.pages / n,
+            "luns_per_cmd": self.luns / n,
+            "fanout_eff": self.luns / self.ideal_luns,
+            "worst_lun_depth": self.depth / n,
+            "ideal_depth": self.ideal_depth / n,
+            "above_ideal_frac": self.above_ideal / n,
+            "service_ns": self.service_ns / n,
+            "self_conflict_ns": self.self_ns / n,
+            "other_io_ns": self.other_ns / n,
+            "luns_busy_while_active": self.busy_ns / self.active_ns if self.active_ns else 0.0,
+            "utilization": self.busy_ns / (p.ndies * elapsed_ns) if elapsed_ns else 0.0,
+            "in_flight": latency / elapsed_ns if elapsed_ns else 0.0,   # Little's law
+        }
+
+
 class DieModel:
     def __init__(self, p: Params):
         self.p = p
         self.next_avail = [0.0] * p.ndies   # die timelines, global for the whole replay
+        self.stats: Dict[str, LunStats] = {}   # op -> LUN use
 
     def run(self, ios: List[Io], t: float, q: int, c_sub: float,
             ready: Optional[List[float]] = None,
@@ -364,6 +419,12 @@ class DieModel:
         nxt = self.next_avail
         inflight: List[float] = []          # completion times: the NVMe queue
         end = t
+        if not ios:
+            return end
+        st = self.stats.get(ios[0].op)      # a job's I/Os all have the same op
+        if st is None:
+            st = self.stats[ios[0].op] = LunStats([0] * p.ndies)
+        nd = p.ndies
         for k, io in enumerate(ios):        # submission order
             arrive = t + (k // p.sub_batch + 1) * c_sub if c_sub else t
             if ready is not None and ready[k] > arrive:
@@ -372,17 +433,38 @@ class DieModel:
                 arrive = max(arrive, heapq.heappop(inflight))   # queue full: wait for a slot
             lat = p.lat(io.op)
             io_end = arrive
-            for pg in pages(io, p.page):
-                d = die(pg, p)
+            dies = [die(pg, p) for pg in pages(io, p.page)]
+            for d in dies:
                 s = nxt[d] if nxt[d] > arrive else arrive
                 s += lat
                 nxt[d] = s
+                st.ops[d] += 1
                 if s > io_end:
                     io_end = s
             heapq.heappush(inflight, io_end)
             if done is not None:
                 done.append(io_end)
+
+            # LUN use of this command
+            n = len(dies)
+            luns = n if n == 1 else len(set(dies))
+            depth = 1 if luns == n else max(dies.count(d) for d in set(dies))
+            ideal = -(-n // nd)
+            st.cmds += 1
+            st.pages += n
+            st.luns += luns
+            st.ideal_luns += min(n, nd)
+            st.depth += depth
+            st.ideal_depth += ideal
+            st.above_ideal += depth > ideal
+            st.service_ns += lat
+            st.self_ns += (depth - 1) * lat
+            st.other_ns += io_end - arrive - depth * lat
+            st.busy_ns += n * lat
+            # Commands arrive in order and jobs do not overlap, so `end` is
+            # how far this job has kept the SSD busy so far.
             if io_end > end:
+                st.active_ns += io_end - max(arrive, end)
                 end = io_end
         return end
 
@@ -538,6 +620,7 @@ def replay(jobs: Dict[int, Job], caller: List[CallerEvent], p: Params,
         sim.run_next()
     sim.prog.close()
     done_jobs = [j for j in jobs.values() if j.complete]
+    elapsed = max(replay_epoch, sim.lock_free_at)   # incl. jobs that end after the epoch
 
     n_ios = sum(len(b.ios) for j in jobs.values() for b in j.batches.values())
     n_bytes = sum(io.bytes for j in jobs.values() for b in j.batches.values() for io in b.ios)
@@ -557,6 +640,7 @@ def replay(jobs: Dict[int, Job], caller: List[CallerEvent], p: Params,
         # per job: ready to go (enq) -> data in place, mean
         "job_ns_mean": (sum(j.end - j.enq for j in done_jobs) / len(done_jobs)) if done_jobs else 0.0,
         "copy_busy_ns": {"h2d": sim.h2d_busy, "d2h": sim.d2h_busy},
+        "lun": {op: st.summary(p, elapsed) for op, st in sim.dies.stats.items()},
     }
 
 
@@ -717,6 +801,44 @@ def fmt_t(ns: Optional[float]) -> str:
     return f"{ns:.0f} ns"
 
 
+def print_lun(op: str, s: dict, p: Params) -> None:
+    """LUN use of one op, in the format of FEMU's read statistics."""
+    name, doing = ("Read", "reading") if op == "read" else ("Write", "writing")
+    w = len(name) + 14                       # "Read balance (LUN)"
+
+    def line(label: str, text: str) -> None:
+        print(f"{label:<{w}} : {text}")
+
+    def where(d: int) -> str:                # die index -> channel / LUN, see die()
+        return f"ch{d % p.nch}/lun{d // p.nch}"
+
+    ops = s["pages_per_lun"]
+    lo, hi = min(ops), max(ops)
+    mean = sum(ops) / len(ops)
+    line(f"{name} balance (LUN)",
+         f"min {lo} ({where(ops.index(lo))}), max {hi} ({where(ops.index(hi))}), "
+         f"mean {mean:.1f}, max/mean {hi / mean:.2f}")
+    line(f"{name}s per channel",
+         " ".join(str(sum(ops[ch::p.nch])) for ch in range(p.nch)))
+    line(f"{name} parallelism",
+         f"{s['pages_per_cmd']:.2f} pages/cmd on {s['luns_per_cmd']:.2f} LUNs/cmd "
+         f"(fan-out eff {s['fanout_eff']:.1%})")
+    line("  worst-LUN depth",
+         f"{s['worst_lun_depth']:.2f} pages/cmd (ideal {s['ideal_depth']:.2f}), "
+         f"{s['above_ideal_frac']:.1%} of cmds above ideal")
+    parts = (s["service_ns"], s["self_conflict_ns"], s["other_io_ns"])
+    total = sum(parts) or 1.0
+    line("  latency split",
+         "service {:.2f} + self-conflict {:.2f} + other I/O {:.2f} us avg ".format(
+             *(x / 1e3 for x in parts))
+         + "({:.1f}/{:.1f}/{:.1f}%)".format(*(100 * x / total for x in parts)))
+    line("  LUN concurrency",
+         f"{s['luns_busy_while_active']:.2f} of {p.ndies} LUNs busy on avg while {doing} "
+         f"(utilization {s['utilization']:.1%})")
+    line("  host in flight",
+         f"{s['in_flight']:.2f} {name.lower()}s on avg (Little's law)")
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("path")
@@ -842,6 +964,10 @@ def _run(a: argparse.Namespace, p: Params) -> int:
             print(f"  {'':5} busiest die {fmt_t(b['busiest_die_ns']):>12}   "
                   f"ops spread evenly {fmt_t(b['spread_ns']):>12}   "
                   f"distinct pages spread evenly {fmt_t(b['distinct_spread_ns']):>12}")
+    print("\nLUN parallelism (die model" + (", GDS replay)" if bres is not None else ")"))
+    for op in ("read", "write"):
+        if op in res["lun"]:
+            print_lun(op, res["lun"][op], p)
     if comp is not None:
         tot = comp["total_ns"] or 1.0
         print(f"\ncompute breakdown (caller time outside SSD waits: {fmt_t(comp['total_ns'])})")
