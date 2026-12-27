@@ -567,3 +567,152 @@ def test_cli_base(tmp_path, capsys):
     file_io(w, 0, "read", 0, 0, 0, 100)
     assert rt.main([w.save(), "--quiet"]) == 0
     assert "Rebuild the C++ extension" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# --ssd-dram: hot gradient rows summed in the SSD
+# ---------------------------------------------------------------------------
+
+ROW = 4096      # 4 gradient rows per page
+
+
+def grad_job(w, job, what, ios, wait=True, **args):
+    """A gradient job submitted at 0, waited for right away."""
+    op = "write" if what.startswith("write") else "read"
+    one_job(w, job, op, submit=0, start=0, ios=ios, batch_t0=0, batch_t1=0, end=0,
+            ios_t=0 if op == "write" else None)
+    w.ev(0, "job", job=job, what=what, **args)
+    if wait:
+        w.ev(0, "gds.wait_begin", job=job)
+        w.ev(0, "gds.wait_end", job=job)
+
+
+def test_parse_size():
+    assert rt.parse_size("512MB") == rt.parse_size("0.5g") == rt.parse_size("0.5") == 2**29
+    assert rt.parse_size("1.5GiB") == 3 * 2**29
+    for bad in ("", "abc", "-1GB", "1XB", "512B"):
+        with pytest.raises(ValueError):
+            rt.parse_size(bad)
+
+
+# p1 needs rows 1, 5 of p0; p2 needs row 5 of p0 and row 0 of p1.
+# k: row 5 of p0 = 2, row 1 of p0 = 1, row 0 of p1 = 1
+def _small_graph():
+    np = pytest.importorskip("numpy")
+    return [8, 4, 4], [[None, None, None],
+                       [np.array([5, 1]), None, None],
+                       [np.array([5]), np.array([0]), None]]
+
+
+def test_hot_rows_cutoff_follows_the_size():
+    sizes, bounds = _small_graph()
+    assert rt.choose_hot_rows(sizes, bounds, 0)["cutoff"] is None
+    for n in (1, 2):                             # k >= 1 needs 3 rows
+        h = rt.choose_hot_rows(sizes, bounds, n)
+        assert (h["cutoff"], h["rows"], h["copies"], h["all_copies"]) == (2, 1, 2, 4)
+    assert h["hot"] == [[1, 1, 1], [0, 0, 0], [0, 0, 0]]
+    assert h["cold"] == [[7, 1, 0], [0, 4, 1], [0, 0, 4]]
+    h = rt.choose_hot_rows(sizes, bounds, 3)
+    assert (h["cutoff"], h["rows"], h["copies"]) == (1, 3, 4)
+    assert rt.choose_hot_rows(sizes, bounds, 10**6)["rows"] == 3    # k = 0 never cached
+
+
+def test_hot_rows_leave_the_flash_and_the_rest_is_packed(tmp_path):
+    sizes, bounds = _small_graph()
+    w = TraceWriter(tmp_path / "t.jsonl")
+    w.ev(0, "epoch.begin", epoch=1)
+    # from0 = 8 own rows; from1 = 4 own + 2 of p0; from2 = 4 own + 1 of p0 + 1 of p1.
+    # from1 is split on the device: pages 10 and 20.
+    grad_job(w, 0, "write.gradient", [(0, 2 * PAGE)], file="grad_l1_from0", bytes=8 * ROW)
+    grad_job(w, 1, "write.gradient", [(10 * PAGE, PAGE), (20 * PAGE, PAGE)],
+             file="grad_l1_from1", bytes=6 * ROW)
+    grad_job(w, 2, "write.gradient", [(30 * PAGE, 2 * PAGE)], file="grad_l1_from2", bytes=6 * ROW)
+    grad_job(w, 3, "gradient.own", [(0, 8 * ROW)], pid=0, file="grad_l1_from0", rows=8)
+    grad_job(w, 4, "gradient.others", [(20 * PAGE, 2 * ROW), (31 * PAGE, ROW)], pid=0,
+             files=["grad_l1_from1", "grad_l1_from2"], rows=3)
+    grad_job(w, 5, "gradient.others", [(31 * PAGE + ROW, ROW)], pid=1,
+             files=["grad_l1_from2"], rows=1)
+    jobs, _ = rt.load_trace(w.save())
+    new, info = rt.cache_hot_rows(jobs, sizes, bounds, ROW, PAGE)      # room for one row
+    assert (info["cutoff"], info["row_bytes"], info["layer_sets"]) == (2, ROW, 1)
+
+    def ios(j):
+        return [(io.dev_off, io.bytes) for io in new[j].batch(0).ios]
+
+    assert ios(0) == [(0, 2 * PAGE)]                        # 7 rows left
+    assert ios(1) == [(10 * PAGE, PAGE), (20 * PAGE, PAGE)]  # 5 rows left
+    assert ios(2) == [(30 * PAGE, 2 * PAGE)]
+    assert ios(3) == [(0, 7 * ROW)]
+    assert ios(4) == [(20 * PAGE, ROW)]                     # row 1 from p1, nothing from p2
+    assert ios(5) == [(31 * PAGE, ROW)]                     # moved up by the row left out
+    # an add reads and writes the row; the owner reads one sum
+    assert [new[j].dram_bytes for j in range(6)] == [2 * ROW] * 3 + [ROW, 0, 0]
+    assert info["dram_rows"] == {"add": 3, "read": 1}
+    assert [io.bytes for io in jobs[3].batch(0).ios] == [8 * ROW]     # input unchanged
+
+
+def _two_partitions(tmp_path, layers=1):
+    """p1 needs all 4 rows of p0. from1's two pages are on the same die."""
+    torch = pytest.importorskip("torch")
+    pt = tmp_path / "parts.pt"
+    torch.save({"partition_sizes": [4, 4],
+                "boundaries": [[None, None], [torch.arange(4), None]]}, pt)
+    w = TraceWriter(tmp_path / "t.jsonl")
+    w.ev(0, "epoch.begin", epoch=1)
+    for l in range(layers):
+        f = f"grad_l{l + 1}_from1"
+        grad_job(w, 2 * l, "write.gradient", [(0, PAGE), (64 * PAGE, PAGE)], file=f, bytes=8 * ROW)
+        grad_job(w, 2 * l + 1, "gradient.others", [(64 * PAGE, PAGE)], pid=0, files=[f], rows=4)
+    w.ev(0, "epoch.end", epoch=1)
+    return w.save(), str(pt)
+
+
+def test_ssd_dram_replay_times(tmp_path):
+    path, pt = _two_partitions(tmp_path)
+    jobs, caller = rt.load_trace(path)
+    new, _ = rt.cache_hot_rows(jobs, *rt.load_partitions(pt), 4 * ROW, PAGE)
+    assert rt.replay(jobs, caller, rt.Params())["ssd_wait_ns"] == 2 * W + R
+    assert rt.replay(new, caller, rt.Params())["ssd_wait_ns"] == W      # only p1's own page
+    # 4 adds = 8 row accesses at 0.1 GB/s take longer than the page program
+    slow = rt.replay(new, caller, rt.Params(ssd_dram_gbps=0.1))
+    assert slow["ssd_wait_ns"] == slow["ssd_dram_busy_ns"] == 8 * ROW / 0.1
+
+
+def test_ssd_dram_holds_two_layers(tmp_path):
+    path, pt = _two_partitions(tmp_path, layers=2)
+    jobs, _ = rt.load_trace(path)
+    parts = rt.load_partitions(pt)
+    assert rt.cache_hot_rows(jobs, *parts, 8 * ROW, PAGE)[1]["layer_sets"] == 2
+    with pytest.raises(rt.HotRowError, match="too small"):
+        rt.cache_hot_rows(jobs, *parts, 8 * ROW - 1, PAGE)
+
+
+def test_ssd_dram_wrong_partition_cache_or_mode(tmp_path):
+    path, pt = _two_partitions(tmp_path)
+    jobs, _ = rt.load_trace(path)
+    sizes, bounds = rt.load_partitions(pt)
+    with pytest.raises(rt.HotRowError, match="does not match"):
+        rt.cache_hot_rows(jobs, [4, 5], bounds, 2**20, PAGE)
+    jobs[0].grad["what"] = "write.gradient.rows"
+    with pytest.raises(rt.HotRowError, match="grad_dedup"):
+        rt.cache_hot_rows(jobs, sizes, bounds, 2**20, PAGE)
+
+
+def test_cli_ssd_dram(tmp_path, capsys):
+    path, pt = _two_partitions(tmp_path)
+    args = [path, "--ssd-dram", "1MB", "--partition-cache", pt]
+    assert rt.main(args) == 0
+    cap = capsys.readouterr()
+    assert "gradient rows with k >= 1: 4 of 8 rows (50.0%), 100.0% of the copies" in cap.out
+    assert "flash page writes" in cap.out and "difference" in cap.out
+    stages = [l.strip("\r").split("  ")[0] for l in cap.err.splitlines() if "done in" in l]
+    assert stages == ["[1/5] load trace", "[2/5] partition cache", "[3/5] replay (flash only)",
+                      "[4/5] replay (SSD DRAM)", "[5/5] die balance"]
+    assert rt.main(args + ["--json", "--quiet"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert (out["ssd_wait_ns"], out["ssd_dram"]["ssd_wait_ns"]) == (2 * W + R, W)
+    assert out["ssd_dram"]["hot_rows"]["flash_bytes"] == {"write": [2 * PAGE, PAGE],
+                                                          "read": [PAGE, 0]}
+    assert rt.main(args[:3]) == 1                              # no partition cache
+    assert rt.main(args + ["--bounce"]) == 1
+    assert rt.main([path, "--ssd-dram", "lots", "--partition-cache", pt]) == 1
