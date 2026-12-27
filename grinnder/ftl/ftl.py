@@ -926,8 +926,12 @@ class FTL:
         """Device byte offsets (cuFile file_offset) for the given row indices"""
         if self.page_size % row_bytes != 0:
             raise ValueError(f"row_bytes={row_bytes} must divide page size {self.page_size}")
-        if row_bytes % self.sector_size != 0:
-            raise ValueError(f"row_bytes={row_bytes} must be a multiple of {self.sector_size}")
+        # A row is whole sectors, or lies inside one sector: then the offsets
+        # are not sector-aligned, and the read functions fetch the whole
+        # sector and keep the row (--gds 0 and 2).
+        if row_bytes % self.sector_size != 0 and self.sector_size % row_bytes != 0:
+            raise ValueError(f"row_bytes={row_bytes} must be a multiple or a divisor of "
+                             f"{self.sector_size}")
 
         rows = np.asarray(rows, dtype=np.int64)
         start = rows * row_bytes

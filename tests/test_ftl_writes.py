@@ -59,3 +59,13 @@ def test_other_tensors_keep_their_cache(ftl):
     ftl.prepare_write("a")
     ftl.prepare_write("a")
     assert ftl.get_tensor_dev_lbas("b") is b     # moving a does not touch b
+
+
+def test_row_offsets_smaller_than_a_sector(ftl):
+    _map(ftl, "r", 2)
+    base = ftl.get_tensor_dev_lbas("r").astype(np.int64) * ftl.sector_size
+    # 256 B rows (64 fp32 values): two per sector, 64 per 16 KiB page
+    got = ftl.get_row_file_offsets("r", [0, 1, 63, 64], 256)
+    assert list(got) == [base[0], base[0] + 256, base[0] + 63 * 256, base[1]]
+    with pytest.raises(ValueError):
+        ftl.get_row_file_offsets("r", [0], 384)

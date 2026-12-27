@@ -697,7 +697,27 @@ struct GpuWriteIo {
     int64_t buf_off;   // devPtr_offset
     int64_t dev_off;   // file_offset (dev_lba * sector_size)
     int64_t size;
+    // Reads of rows smaller than a sector (--gds 2 only): bytes [skip, skip + copy)
+    // of what was read go to buf_off. copy < 0: all of it.
+    int64_t skip = 0;
+    int64_t copy = -1;
+
+    int64_t wanted() const { return copy < 0 ? size : copy; }
 };
+
+// Splits device bytes [dev_off, dev_off + size), which may start or end inside
+// a sector, into reads of whole sectors of at most GPU_WRITE_MAX_IO bytes.
+// add(offset in the run, device offset, bytes read, skip, copy) per read.
+template <typename Add>
+static void split_unaligned(int64_t dev_off, int64_t size, int64_t sector_size, Add add) {
+    const int64_t end = dev_off + size;
+    const int64_t read_end = (end + sector_size - 1) / sector_size * sector_size;
+    for (int64_t a = dev_off / sector_size * sector_size; a < read_end; a += GPU_WRITE_MAX_IO) {
+        const int64_t len = std::min(GPU_WRITE_MAX_IO, read_end - a);
+        const int64_t lo = std::max(a, dev_off), hi = std::min(a + len, end);
+        add(lo - dev_off, a, len, lo - a, hi - lo);
+    }
+}
 
 static std::mutex g_gpu_write_mutex;
 // Serializes cuFile batches when gds_direct_mode() is on.
@@ -734,16 +754,29 @@ static void run_batches_ioctl(int64_t fd, const std::vector<GpuWriteIo>& ios,
     // Copies I/Os [first, end) between the GPU and staging and waits. One copy
     // per span that is back to back in the same GPU tensor.
     auto copy_batch = [&](size_t first, size_t end) {
+        // If only parts of the sectors read are wanted, move those parts
+        // together first (in place, towards the front), so spans stay long.
+        bool pack = false;
+        for (size_t i = first; i < end; ++i) pack = pack || ios[i].wanted() != ios[i].size;
+        std::vector<int64_t> host_off(stage_off.begin() + first, stage_off.begin() + end);
+        if (pack) {
+            int64_t off = 0;
+            for (size_t i = first; i < end; ++i) {
+                std::memmove(st + off, st + stage_off[i] + ios[i].skip, ios[i].wanted());
+                host_off[i - first] = off;
+                off += ios[i].wanted();
+            }
+        }
         for (size_t i = first; i < end;) {
-            int64_t len = ios[i].size;
+            int64_t len = ios[i].wanted();
             size_t j = i + 1;
             while (j < end && ios[j].base == ios[i].base &&
                    ios[j].buf_off == ios[i].buf_off + len) {
-                len += ios[j].size;
+                len += ios[j].wanted();
                 ++j;
             }
             uint8_t* gpu = static_cast<uint8_t*>(ios[i].base) + ios[i].buf_off;
-            uint8_t* host = st + stage_off[i];
+            uint8_t* host = st + host_off[i - first];
             C10_CUDA_CHECK(cudaMemcpyAsync(is_read ? gpu : host, is_read ? host : gpu, len,
                                            is_read ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToHost,
                                            stream));
@@ -1191,11 +1224,21 @@ int64_t gather_partitions_direct_raw_async(
     std::vector<TailCopy> tails;
     for (int64_t k = 0; k < r.size(0); ++k) {
         const int64_t dev_off = rp[3*k], buf_off = rp[3*k+1], size = rp[3*k+2];
-        TORCH_CHECK(dev_off % sector_size == 0 && size % sector_size == 0,
-                    "gather run ", k, " not sector-aligned: dev_off=", dev_off, " size=", size);
         TORCH_CHECK(buf_off >= 0 && buf_off < dst_bytes,
                     "gather run ", k, " starts outside dst: buf_off=", buf_off,
                     " dst_bytes=", dst_bytes);
+        if (dev_off % sector_size != 0 || size % sector_size != 0) {
+            // Rows smaller than a sector: read whole sectors, keep the rows
+            TORCH_CHECK(g_gds_emulate.load(std::memory_order_relaxed),
+                        "gather run ", k, " not sector-aligned: dev_off=", dev_off, " size=", size,
+                        ". Rows smaller than a sector need --gds 0 or 2");
+            TORCH_CHECK(buf_off + size <= dst_bytes, "gather run ", k, " ends outside dst");
+            split_unaligned(dev_off, size, sector_size,
+                            [&](int64_t at, int64_t dev, int64_t len, int64_t skip, int64_t copy) {
+                                ios.push_back({dst_raw, buf_off + at, dev, len, skip, copy});
+                            });
+            continue;
+        }
         for (int64_t done = 0; done < size; done += GPU_WRITE_MAX_IO) {
             const int64_t b = buf_off + done;
             if (b >= dst_bytes) break;   // rest of the run is padding
@@ -1457,17 +1500,25 @@ int64_t gather_partitions_nvme_async(
         int64_t dev_off;   // device byte offset
         int64_t size;      // bytes read from the device (sector multiple)
         int64_t copy;      // bytes copied to dst (<= size)
+        int64_t skip = 0;  // bytes read before the first one copied (rows < a sector)
     };
     auto r = runs.to(at::kCPU).contiguous();
     const int64_t* rp = r.data_ptr<int64_t>();
     std::vector<ReadIo> ios;
     for (int64_t k = 0; k < r.size(0); ++k) {
         const int64_t dev_off = rp[3*k], buf_off = rp[3*k+1], size = rp[3*k+2];
-        TORCH_CHECK(dev_off % sector_size == 0 && size % sector_size == 0,
-                    "gather run ", k, " not sector-aligned: dev_off=", dev_off, " size=", size);
         TORCH_CHECK(buf_off >= 0 && buf_off < dst_bytes,
                     "gather run ", k, " starts outside dst: buf_off=", buf_off,
                     " dst_bytes=", dst_bytes);
+        if (dev_off % sector_size != 0 || size % sector_size != 0) {
+            // Rows smaller than a sector: read whole sectors, keep the rows
+            TORCH_CHECK(buf_off + size <= dst_bytes, "gather run ", k, " ends outside dst");
+            split_unaligned(dev_off, size, sector_size,
+                            [&](int64_t at, int64_t dev, int64_t len, int64_t skip, int64_t copy) {
+                                ios.push_back({buf_off + at, dev, len, copy, skip});
+                            });
+            continue;
+        }
         for (int64_t done = 0; done < size; done += GPU_WRITE_MAX_IO) {
             const int64_t b = buf_off + done;
             if (b >= dst_bytes) break;   // rest of the run is padding
@@ -1618,14 +1669,26 @@ int64_t gather_partitions_nvme_async(
                 break;
             }
 
+            // If only parts of the sectors read are wanted, move those parts
+            // together first (in place, towards the front), so spans stay long.
+            bool pack = false;
+            for (size_t i = 0; i < n; ++i) pack = pack || ios[first + i].copy != ios[first + i].size;
+            if (pack) {
+                int64_t off = 0;
+                for (size_t i = 0; i < n; ++i) {
+                    const ReadIo& io = ios[first + i];
+                    std::memmove(st + off, st + stage_off[i] + io.skip, io.copy);
+                    stage_off[i] = off;
+                    off += io.copy;
+                }
+            }
+
             // One copy per span that is contiguous in dst and in staging
             // (usually long runs; vector regions end at their list pages).
-            // A clipped I/O (copy < size) ends a span: its padding is not copied.
             for (size_t i = 0; i < n;) {
                 int64_t len = ios[first + i].copy;
                 size_t j = i + 1;
-                while (j < n && ios[first + j - 1].copy == ios[first + j - 1].size &&
-                       ios[first + j].buf_off == ios[first + i].buf_off + len &&
+                while (j < n && ios[first + j].buf_off == ios[first + i].buf_off + len &&
                        stage_off[j] == stage_off[i] + len) {
                     len += ios[first + j].copy;
                     ++j;
