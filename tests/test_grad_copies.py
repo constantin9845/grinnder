@@ -51,6 +51,15 @@ def test_block_pages_matches_row_ranges():
                     off += int(m[p, w])
 
 
+def test_dram_fit_takes_the_lowest_cutoff_that_fits():
+    k = np.array([0, 0, 1, 1, 1, 2, 5])
+    fit = lambda rows, layers: gc.dram_fit(k, 1024, layers, rows * 1024)
+    assert fit(4, 1) == {"cutoff": 2, "rows": 2, "copies": 7}     # k >= 1 would be 5 rows
+    assert fit(5, 1) == {"cutoff": 1, "rows": 5, "copies": 10}
+    assert fit(4, 2) == fit(2, 1) == {"cutoff": 2, "rows": 2, "copies": 7}
+    assert fit(1, 3) == {"cutoff": None, "rows": 0, "copies": 0}
+
+
 def test_cli_and_files(tmp_path, capsys):
     path = tmp_path / "c.pt"
     torch.save({"num_parts": 3, "partition_sizes": SIZES, "boundaries": BOUNDARIES,

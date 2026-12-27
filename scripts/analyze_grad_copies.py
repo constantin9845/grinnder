@@ -19,7 +19,8 @@ rows have the most copies. The counts are the same for every gradient layer
 (num_layers - 1 of them) and for both row orders; only the row's position
 inside its partition depends on the order (positions here: original order).
 
-Printed: totals, rows by k, owner partitions (reads), writer partitions,
+Printed: totals, rows by k, what fits in an SSD DRAM of a given size (--dram-gb;
+same rule as replay_trace.py --ssd-dram), owner partitions (reads), writer partitions,
 owner <- writer pairs, top rows. Pages are different 16 KiB pages per block read;
 a block that does not start or end on a page edge shares that page with its
 neighbor, so the page is read by both owners.
@@ -95,7 +96,25 @@ def gib(b: float) -> str:
     return f"{b / 2**30:.2f} GiB"
 
 
-def report(d: Dict[str, Any], row_bytes: int, page_bytes: int, layers: int, top_n: int) -> None:
+def dram_fit(k: np.ndarray, row_bytes: int, layers: int, dram_bytes: float) -> Dict[str, Any]:
+    """Rows summed in an SSD DRAM of this size: all rows with k >= cutoff, for the
+    lowest cutoff that fits. Two gradient layers are held at once (one is read
+    while the next one is written). cutoff None: nothing fits."""
+    hist = np.bincount(k).tolist()
+    max_rows = int(dram_bytes) // (row_bytes * max(1, min(2, layers)))
+    out: Dict[str, Any] = {"cutoff": None, "rows": 0, "copies": 0}
+    rows = copies = 0
+    for t in range(len(hist) - 1, 0, -1):
+        rows += hist[t]
+        copies += t * hist[t]
+        if rows > max_rows:
+            break
+        out = {"cutoff": t, "rows": rows, "copies": copies}
+    return out
+
+
+def report(d: Dict[str, Any], row_bytes: int, page_bytes: int, layers: int, top_n: int,
+           dram_gb: Sequence[float] = ()) -> None:
     k = np.concatenate(d["k"])
     n, copies = k.size, int(k.sum())
     P = len(d["rows"])
@@ -124,6 +143,20 @@ def report(d: Dict[str, Any], row_bytes: int, page_bytes: int, layers: int, top_
                   f"{int(sel.sum()) / max(1, copies):>10.1%} "
                   f"{(sel.size + int(sel.sum())) / (n + copies):>13.1%}")
         lo = hi + 1
+
+    if dram_gb and copies:
+        stored = layers * (n + copies) * row_bytes
+        print("\nhot rows kept and summed in SSD DRAM (rows with the most copies first; "
+              f"{max(1, min(2, layers))} layer(s) held at once)")
+        print(f"  gradients on flash per epoch without it: {gib(stored)} each way")
+        print(f"  {'DRAM':>8} {'k >=':>5} {'rows':>12} {'of rows':>8} {'of copies':>10} "
+              f"{'left on flash':>14} {'saved':>12}")
+        for g in dram_gb:
+            f = dram_fit(k, row_bytes, layers, g * 2**30)
+            saved = layers * (f["rows"] + f["copies"]) * row_bytes
+            print(f"  {f'{g:g} GiB':>8} {f['cutoff'] or '-':>5} {f['rows']:>12,} "
+                  f"{f['rows'] / n:>8.1%} {f['copies'] / copies:>10.1%} "
+                  f"{gib(stored - saved):>14} {gib(saved):>12}")
 
     m, reads = d["matrix"], d["rows"] + d["copies"]
     print("\nowner partitions, most rows read first (reads = own rows + copies)")
@@ -216,11 +249,15 @@ def save(d: Dict[str, Any], out: str, perm: Optional[np.ndarray]) -> None:
 
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--cache", required=True, help="partition cache .pt file")
+    ap.add_argument("--cache", required=True, help="partition cache .pt file, or the output of "
+                    "partition_edge_list.py")
     ap.add_argument("--row-bytes", type=int, default=1024,
                     help="gradient row size (default 1024 = --hidden 256, fp32)")
     ap.add_argument("--page-bytes", type=int, default=16384)
     ap.add_argument("--num-layers", type=int, default=3, help="model layers (default 3)")
+    ap.add_argument("--dram-gb", type=float, nargs="*", default=[0.5, 1, 2, 4, 8, 16, 32],
+                    help="SSD DRAM sizes in GiB for the hot row table "
+                         "(default 0.5 1 2 4 8 16 32)")
     ap.add_argument("--top", type=int, default=20, help="hottest rows to list (default 20)")
     ap.add_argument("--out", help="also write CSV / npz files to this folder")
     a = ap.parse_args(argv)
@@ -234,7 +271,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     d = copies_profile(sizes, cache["boundaries"], a.page_bytes // a.row_bytes)
     d["top"] = top_rows(d, cache["boundaries"], perm, a.top)
     print(f"{a.cache}: {len(sizes)} partitions, {sum(sizes):,} nodes")
-    report(d, a.row_bytes, a.page_bytes, a.num_layers - 1, a.top)
+    report(d, a.row_bytes, a.page_bytes, a.num_layers - 1, a.top, a.dram_gb)
     if a.out:
         save(d, a.out, perm)
     return 0
