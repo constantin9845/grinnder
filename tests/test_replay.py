@@ -383,3 +383,187 @@ def test_progress_on_stderr_quiet_and_off_for_library_calls(tmp_path, capsys):
     assert capsys.readouterr().err == ""
     run(path)                                    # library use: no progress
     assert capsys.readouterr().err == ""
+
+
+# ---------------------------------------------------------------------------
+# io_mode=base
+# ---------------------------------------------------------------------------
+
+def file_io(w, io, op, t, t_submitted, wait_t, wait_end, file="a.pt", offset=0, nbytes=PAGE, busy=0):
+    """file.* events of one read/write that is submitted and then waited for."""
+    w.ev(t, "file.submit", io=io, op=op, file=file, offset=offset, bytes=nbytes, gpu_busy=busy)
+    w.ev(t_submitted, "file.submit_end", io=io)
+    w.ev(wait_t, "file.wait_begin", io=io)
+    w.ev(wait_end, "file.wait_end", io=io)
+
+
+def test_base_measured_io_is_replaced_by_die_time(tmp_path):
+    w = TraceWriter(tmp_path / "t.jsonl")
+    w.ev(0, "epoch.begin", epoch=1)
+    # measured: 100 us in the submit call, 300 us in the wait
+    file_io(w, 0, "read", t=10_000, t_submitted=110_000, wait_t=115_000, wait_end=415_000,
+            nbytes=128 * 1024)
+    w.ev(500_000, "epoch.end", epoch=1)
+    res = run(w.save())
+    assert res["io_mode"] == "base"
+    assert res["compute_ns"] == 10_000 + 5_000 + 85_000
+    assert res["ssd_wait_ns"] == R - 5_000             # 5 us of the read ran behind the caller
+    assert res["ssd_wait_by_op"] == {"read": R - 5_000}
+    assert res["epoch_ns"] == 10_000 + R + 85_000
+
+
+def test_base_file_ios_overlap_without_a_lock(tmp_path):
+    # Two files on different dies, both submitted before the first wait.
+    w = TraceWriter(tmp_path / "t.jsonl")
+    w.ev(0, "epoch.begin", epoch=1)
+    for io in (0, 1):
+        w.ev(0, "file.submit", io=io, op="read", file=f"{io}.pt", offset=0, bytes=PAGE, gpu_busy=0)
+        w.ev(0, "file.submit_end", io=io)
+    for io in (0, 1):
+        w.ev(0, "file.wait_begin", io=io)
+        w.ev(0, "file.wait_end", io=io)
+    w.ev(0, "epoch.end", epoch=1)
+    res = run(w.save())
+    assert res["ssd_wait_ns"] == R
+    assert res["lun"]["read"]["luns_busy_while_active"] == 2
+
+
+def test_base_submit_blocks_while_the_ring_is_full(monkeypatch):
+    monkeypatch.setattr(rt, "FILE_DEPTH", 1)
+    monkeypatch.setattr(rt, "FILE_REQ_BYTES", PAGE)
+    job = rt.Job(0, op="read", file=True)
+    job.batch(0).ios = rt.file_requests(0, 3 * PAGE)    # 3 requests on dies 0..2
+    rt.derive({0: job})
+    sim = rt.FileSimulator({0: job}, rt.Params())
+    assert sim.submit_file(job, 0.0) == 2 * R           # the third request gets its slot
+    assert job.end == 3 * R
+
+
+def test_base_requests_of_a_file():
+    assert [(r.dev_off, r.bytes) for r in rt.file_requests(PAGE, (8 << 20) + 4096 + 10)] == [
+        (PAGE, 8 << 20), (PAGE + (8 << 20), 4096), (PAGE + (8 << 20) + 4096, 4096)]
+    assert rt.file_requests(0, 0) == []
+
+
+def test_base_rewritten_file_gets_fresh_pages(tmp_path):
+    w = TraceWriter(tmp_path / "t.jsonl")
+    w.ev(0, "epoch.begin", epoch=1)
+    file_io(w, 0, "write", 0, 0, 0, 0, offset=0, nbytes=8192)
+    file_io(w, 1, "write", 0, 0, 0, 0, offset=8192, nbytes=8192)     # same file, next chunk
+    file_io(w, 2, "write", 0, 0, 0, 0, offset=0, nbytes=8192)        # replaces it
+    file_io(w, 3, "read", 0, 0, 0, 0, offset=8192, nbytes=8192)
+    jobs, _ = rt.load_trace(w.save())
+    assert [jobs[i].batch(0).ios[0].dev_off for i in range(4)] == [
+        0, 8192, rt.FILE_ALIGN, rt.FILE_ALIGN + 8192]
+
+
+def _write_over_copy(tmp_path, copy_done):
+    """A gather (300 us) launched right before a slow measured write (900 us)."""
+    w = TraceWriter(tmp_path / "t.jsonl")
+    w.ev(0, "epoch.begin", epoch=1)
+    w.ev(0, "copy.submit", copy=5, queue=0, holds=1, stream=7, bytes=PAGE)
+    w.ev(0, "file.submit", io=0, op="write", file="a.pt", offset=0, bytes=PAGE, gpu_busy=0)
+    w.ev(0, "file.submit_end", io=0)
+    w.ev(0, "file.wait_begin", io=0)
+    if copy_done:
+        w.ev(300_000, "copy.done", copy=5)
+    w.ev(900_000, "file.wait_end", io=0)
+    w.ev(910_000, "copy.wait_begin", stream=7)
+    w.ev(910_000, "copy.synced", copy=5)
+    w.ev(912_000, "copy.wait_end")
+    w.ev(912_000, "epoch.end", epoch=1)
+    return w.save()
+
+
+def test_base_copy_hidden_by_the_slow_ssd_is_exposed(tmp_path):
+    path = _write_over_copy(tmp_path, copy_done=True)
+    res = run(path)
+    # The write takes 200 us now, so the 300 us copy is no longer covered.
+    assert res["ssd_wait_ns"] == W
+    assert res["copy_wait_ns"] == 300_000 - W - 10_000
+    assert res["compute_ns"] == 10_000 + 2_000         # the measured wait was not the copy
+    assert res["epoch_ns"] == 300_000 + 2_000
+    jobs, caller = rt.load_trace(path)
+    assert rt.compute_breakdown(path, caller)["total_ns"] == res["compute_ns"]
+
+
+def test_base_copy_of_unknown_length_keeps_the_measured_wait(tmp_path):
+    res = run(_write_over_copy(tmp_path, copy_done=False))
+    assert res["copy_wait_ns"] == 0
+    assert res["epoch_ns"] == W + 10_000 + 2_000
+
+
+def test_base_wait_after_the_copy_counts_as_compute(tmp_path):
+    w = TraceWriter(tmp_path / "t.jsonl")
+    w.ev(0, "epoch.begin", epoch=1)
+    file_io(w, 0, "read", 0, 0, 0, 0)
+    w.ev(0, "copy.submit", copy=0, queue=1, holds=1, stream=3, bytes=PAGE)
+    w.ev(1_000, "copy.wait_begin", stream=3)
+    w.ev(50_000, "copy.done", copy=0)
+    w.ev(50_000, "copy.synced", copy=0)
+    w.ev(70_000, "copy.wait_end")                       # 20 us more on the stream
+    w.ev(70_000, "epoch.end", epoch=1)
+    res = run(w.save())
+    assert (res["copy_wait_ns"], res["compute_ns"]) == (49_000, 1_000 + 20_000)
+    assert res["epoch_ns"] == R + 70_000
+
+
+def test_base_pool_wait_for_an_upload_only_waits_until_it_starts(tmp_path):
+    # gather (100 us) then upload (50 us) in the H2D pool. The pool wait returns
+    # once the upload is on its stream; the stream wait covers the copy itself.
+    w = TraceWriter(tmp_path / "t.jsonl")
+    w.ev(0, "epoch.begin", epoch=1)
+    file_io(w, 0, "read", 0, 0, 0, 0)
+    w.ev(0, "copy.submit", copy=0, queue=0, holds=1, stream=1, bytes=PAGE)
+    w.ev(0, "copy.submit", copy=1, queue=0, holds=0, stream=2, bytes=PAGE)
+    w.ev(100_000, "copy.done", copy=0)
+    w.ev(150_000, "copy.done", copy=1)
+    w.ev(200_000, "copy.wait_begin")
+    w.ev(200_000, "copy.synced", copy=1)
+    w.ev(200_000, "copy.wait_end")
+    w.ev(200_000, "copy.wait_begin", stream=2)
+    w.ev(200_000, "copy.wait_end")
+    w.ev(200_000, "epoch.end", epoch=1)
+    jobs, caller = rt.load_trace(w.save())
+    waits = [x for _, _, ev, x in caller if ev == "copy.wait_begin"]
+    assert [([c.id for c in x.copies], [c.id for c in x.queued]) for x in waits] == [
+        ([], [1]), ([1], [])]
+    c = waits[1].copies[0]
+    assert (c.start_t, c.cost) == (100_000, 50_000)
+
+
+def test_base_staging_copy_uses_its_gpu_time(tmp_path):
+    w = TraceWriter(tmp_path / "t.jsonl")
+    w.ev(0, "epoch.begin", epoch=1)
+    w.ev(0, "copy.submit", copy="s0", queue="staging", holds=1, bytes=PAGE)
+    file_io(w, 0, "read", 0, 0, 0, 500_000)
+    w.ev(500_000, "copy.wait_begin", copies=["s0"])
+    w.ev(500_000, "copy.wait_end")
+    w.ev(500_000, "copy.time", copy="s0", ns=60_000)
+    w.ev(500_000, "epoch.end", epoch=1)
+    res = run(w.save())
+    assert (res["ssd_wait_ns"], res["copy_wait_ns"], res["epoch_ns"]) == (R, 20_000, 60_000)
+
+
+def test_base_bound_for_kernels_behind_the_ssd(tmp_path):
+    w = TraceWriter(tmp_path / "t.jsonl")
+    w.ev(0, "epoch.begin", epoch=1)
+    file_io(w, 0, "read", 0, 10_000, 10_000, 510_000, busy=1)
+    w.ev(510_000, "epoch.end", epoch=1)
+    # 510 us measured, 40 us modeled
+    assert run(w.save())["kernels_hidden_max_ns"] == 510_000 - R
+
+
+def test_cli_base(tmp_path, capsys):
+    path = _write_over_copy(tmp_path, copy_done=True)
+    assert rt.main([path, "--quiet", "--compute"]) == 0
+    out = capsys.readouterr().out
+    assert "mode    base" in out and "copy wait (exposed)" in out
+    assert "Rebuild the C++ extension" not in out
+    assert rt.main([path, "--quiet", "--bounce"]) == 1
+
+    w = TraceWriter(tmp_path / "old.jsonl")
+    w.ev(0, "epoch.begin", epoch=1)
+    file_io(w, 0, "read", 0, 0, 0, 100)
+    assert rt.main([w.save(), "--quiet"]) == 0
+    assert "Rebuild the C++ extension" in capsys.readouterr().out

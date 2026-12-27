@@ -115,6 +115,39 @@ static int64_t mono_ns() {
     return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
 }
 
+// Background DRAM <-> GPU copies (base mode). They run behind the caller's file
+// I/O, so the replay needs their own durations (scripts/replay_trace.py).
+//   copy.submit  caller  copy, queue (0 H2D pool, 1 D2H pool), stream, bytes,
+//                        holds (1: the pool thread is busy until the copy is done)
+//   copy.done    worker or CUDA callback
+//   copy.synced  caller  the copy a pool synchronize() waited for
+static std::atomic<int64_t> g_copy_next{0};
+
+// Returns the copy's id, -1 with tracing off.
+static int64_t trace_copy_submit(int queue, bool holds, int64_t stream, int64_t bytes) {
+    if (!trace_on()) return -1;
+    const int64_t id = g_copy_next.fetch_add(1);
+    trace_emit("copy.submit", trace_args({{"copy", id}, {"queue", queue}, {"holds", holds ? 1 : 0},
+                                          {"stream", stream}, {"bytes", bytes}}));
+    return id;
+}
+
+static void trace_copy_done(int64_t id) {
+    if (id >= 0) trace_emit("copy.done", trace_args({{"copy", id}}));
+}
+
+static void trace_copy_synced(int64_t id) {
+    if (id >= 0) trace_emit("copy.synced", trace_args({{"copy", id}}));
+}
+
+// Logs copy.done once the work queued on `stream` so far has finished.
+static void trace_copy_done_on(int64_t id, cudaStream_t stream) {
+    if (id < 0) return;
+    cudaLaunchHostFunc(stream, [](void* p) {
+        trace_copy_done(static_cast<int64_t>(reinterpret_cast<intptr_t>(p)));
+    }, reinterpret_cast<void*>(static_cast<intptr_t>(id)));
+}
+
 void trace_enable(bool on) { g_trace_on.store(on); }
 bool trace_enabled() { return trace_on(); }
 
@@ -223,8 +256,8 @@ static ThreadPool &getD2HPool() {
   return pool;
 }
 
-void h2d_synchronize() { getH2DPool().synchronize(); }
-void d2h_synchronize() { getD2HPool().synchronize(); }
+void h2d_synchronize() { trace_copy_synced(getH2DPool().synchronize()); }
+void d2h_synchronize() { trace_copy_synced(getD2HPool().synchronize()); }
 
 void d2h_copy_async(torch::Tensor src, torch::Tensor dst) {
   AT_ASSERTM(src.is_cuda(), "Source must be a CUDA tensor");
@@ -236,13 +269,15 @@ void d2h_copy_async(torch::Tensor src, torch::Tensor dst) {
   AT_ASSERTM(stream != at::cuda::getDefaultCUDAStream(src.get_device()),
              "Async D2H requires a non-default CUDA stream");
 
+  const int64_t copy = trace_copy_submit(1, false, stream.id(), src.numel() * src.element_size());
   AT_DISPATCH_ALL_TYPES_AND(at::ScalarType::Half,src.scalar_type(), "d2h_copy_async", [&] {
     getD2HPool().run([=] {
       auto src_ptr = src.data_ptr<scalar_t>();
       auto dst_ptr = dst.data_ptr<scalar_t>();
       cudaMemcpyAsync(dst_ptr, src_ptr, src.numel() * sizeof(scalar_t),
                       cudaMemcpyDeviceToHost, stream);
-    });
+      trace_copy_done_on(copy, stream);
+    }, copy);
   });
 }
 
@@ -256,13 +291,15 @@ void h2d_copy_async(torch::Tensor src, torch::Tensor dst) {
   AT_ASSERTM(stream != at::cuda::getDefaultCUDAStream(dst.get_device()),
              "Async H2D requires a non-default CUDA stream");
 
+  const int64_t copy = trace_copy_submit(0, false, stream.id(), src.numel() * src.element_size());
   AT_DISPATCH_ALL_TYPES_AND(at::ScalarType::Half,src.scalar_type(), "h2d_copy_async", [&] {
     getH2DPool().run([=] {
       auto src_ptr = src.data_ptr<scalar_t>();
       auto dst_ptr = dst.data_ptr<scalar_t>();
       cudaMemcpyAsync(dst_ptr, src_ptr, src.numel() * sizeof(scalar_t),
                       cudaMemcpyHostToDevice, stream);
-    });
+      trace_copy_done_on(copy, stream);
+    }, copy);
   });
 }
 
@@ -325,6 +362,7 @@ void gather_partitions(int pid, std::vector<torch::Tensor> srcs,
   AT_ASSERTM(stream != at::cuda::getDefaultCUDAStream(dst.get_device()),
              "Async gather requires a non-default CUDA stream");
 
+  const int64_t copy = trace_copy_submit(0, true, stream.id(), dst.numel() * dst.element_size());
   AT_DISPATCH_ALL_TYPES_AND(at::ScalarType::Half,dst.scalar_type(), "gather_partitions", [&] {
     getH2DPool().run([=] {
       auto dst_data = dst.data_ptr<scalar_t>();
@@ -370,7 +408,8 @@ void gather_partitions(int pid, std::vector<torch::Tensor> srcs,
       // (in keep_alive) are freed. This runs in the worker thread,
       // so main thread stays async.
       cudaStreamSynchronize(stream);
-    });
+      trace_copy_done(copy);
+    }, copy);
   });
 }
 
@@ -1862,6 +1901,7 @@ void scatter_partitions(int pid, torch::Tensor src,
   AT_ASSERTM(stream != at::cuda::getDefaultCUDAStream(src.get_device()),
              "Async scatter requires a non-default CUDA stream");
 
+  const int64_t copy = trace_copy_submit(1, true, stream.id(), src.numel() * src.element_size());
   AT_DISPATCH_ALL_TYPES_AND(at::ScalarType::Half,src.scalar_type(), "scatter_partitions", [&] {
     getD2HPool().run([=] {
       auto src_data = src.data_ptr<scalar_t>();
@@ -1911,7 +1951,8 @@ void scatter_partitions(int pid, torch::Tensor src,
 
       AT_ASSERTM(total_offset == src.size(0),
                   "Scatter: copied size mismatch with source");
-    });
+      trace_copy_done(copy);
+    }, copy);
   });
 }
 

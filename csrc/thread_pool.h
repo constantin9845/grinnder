@@ -1,10 +1,14 @@
 #pragma once
 
 #include <condition_variable>
+#include <cstdint>
+#include <functional>
 #include <future>
+#include <memory>
 #include <mutex>
 #include <queue>
 #include <thread>
+#include <utility>
 
 // Single-worker thread pool for serialized async operations.
 // Used for H2D and D2H transfer queues.
@@ -12,15 +16,18 @@ class ThreadPool {
 public:
   ThreadPool();
   ~ThreadPool();
-  template <class F> void run(F &&f);
-  void synchronize();
+  // tag: id returned by the synchronize() call that waits for this task.
+  template <class F> void run(F &&f, int64_t tag = -1);
+  // Waits for the oldest task not waited for yet (one task per call) and
+  // returns its tag; -1 if there is none.
+  int64_t synchronize();
 
 private:
   bool stop;
   std::mutex mutex;
   std::thread worker;
   std::condition_variable condition;
-  std::queue<std::future<void>> results;
+  std::queue<std::pair<std::future<void>, int64_t>> results;
   std::queue<std::function<void()>> tasks;
 };
 
@@ -51,10 +58,10 @@ inline ThreadPool::~ThreadPool() {
   worker.join();
 }
 
-template <class F> void ThreadPool::run(F &&f) {
+template <class F> void ThreadPool::run(F &&f, int64_t tag) {
   auto task = std::make_shared<std::packaged_task<void()>>(
       std::bind(std::forward<F>(f)));
-  results.emplace(task->get_future());
+  results.emplace(task->get_future(), tag);
   {
     std::unique_lock<std::mutex> lock(mutex);
     tasks.emplace([task]() { (*task)(); });
@@ -62,9 +69,11 @@ template <class F> void ThreadPool::run(F &&f) {
   condition.notify_one();
 }
 
-inline void ThreadPool::synchronize() {
+inline int64_t ThreadPool::synchronize() {
   if (results.empty())
-    return;
-  results.front().get();
+    return -1;
+  const int64_t tag = results.front().second;
+  results.front().first.get();
   results.pop();
+  return tag;
 }

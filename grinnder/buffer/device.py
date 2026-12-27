@@ -12,7 +12,7 @@ import torch
 from torch import Tensor
 
 from grinnder.buffer.host import HostBuffer
-from grinnder.stats import stat, timed, timed_by
+from grinnder.stats import stat, timed, timed_by, trace
 
 
 class DeviceBuffer:
@@ -224,15 +224,16 @@ class DeviceBuffer:
         Also waits for async SSD gathers, whose reads no CUDA stream tracks.
         """
         self.wait_gather()
-        try:
-            from grinnder._C import h2d_synchronize as _h2d_sync
+        with trace.copy_wait(stream=stream):
             try:
-                _h2d_sync()
-            except RuntimeError:
-                pass  # No pending H2D operations
-        except ImportError:
-            pass
-        torch.cuda.synchronize(stream)
+                from grinnder._C import h2d_synchronize as _h2d_sync
+                try:
+                    _h2d_sync()
+                except RuntimeError:
+                    pass  # No pending H2D operations
+            except ImportError:
+                pass
+            torch.cuda.synchronize(stream)
 
     # ------------------------------------------------------------------
     # Utility

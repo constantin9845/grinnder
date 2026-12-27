@@ -104,7 +104,7 @@ def main():
     parser.add_argument("--trace", action="store_true",
                         help="Write a chronological event log of every epoch to "
                              "<breakdown_json stem>_trace_epoch<N>.jsonl. SSD I/O events "
-                             "(each cuFile batch and I/O completion) only with --gds 1 or 2.")
+                             "need --io_mode base, or ours with --gds 1 or 2.")
     parser.add_argument("--breakdown_json", type=str, default="time_breakdown.json",
                         help="Where to save the per-epoch time breakdown (SSD / data movement / compute).")
     parser.add_argument("--row_order", type=str, default="original", choices=["original", "grouped"],
@@ -301,8 +301,8 @@ def main():
     if args.trace:
         stem = args.breakdown_json[:-5] if args.breakdown_json.endswith(".json") else args.breakdown_json
         trace.start(f"{stem}_trace_epoch{{}}.jsonl")
-        if not (args.io_mode == "ours" and args.gds):
-            print("[trace] note: no SSD I/O events without --io_mode ours --gds 1 or 2")
+        if args.io_mode == "ours" and not args.gds:
+            print("[trace] note: no SSD I/O events with --io_mode ours --gds 0; use --gds 1 or 2")
 
     for epoch in range(1, args.epochs + 1):
         t0 = time.time()

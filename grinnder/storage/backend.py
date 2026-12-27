@@ -42,6 +42,7 @@ class StorageBackend:
     ):
         assert io_mode in ("ours", "base"), f"unknown io_mode {io_mode!r}"
         self.io_mode = io_mode
+        trace.base = io_mode == "base"   # log its file I/O and DRAM <-> GPU copies
         # Ours only: cuFile batch I/O (True) or NVMe passthrough + pinned
         # host buffer (False). Base never uses either.
         if gds and io_mode != "ours":
@@ -99,6 +100,10 @@ class StorageBackend:
         self._pending_gpu_writes: Dict[str, Tuple[int, str]] = {}
         # base mode: io_uring handle -> breakdown key of waiting for it
         self._handle_keys: Dict[int, str] = {}
+        # base, --trace: io_uring handle -> io number of its file.* events
+        self._trace_ios: Dict[int, int] = {}
+        self._n_trace_ios = 0
+        self._n_trace_copies = 0
         # base: pinned staging buffers for GPU -> file writes (allocated on first use)
         self._staging: Optional[list] = None
 
@@ -210,7 +215,7 @@ class StorageBackend:
         nbytes = src.numel()
         path = self._path(file_id)
         if nbytes == 0:
-            self.wait(self._io_engine.submit_write(path, src.cpu(), 0, 0), key=wait_key)
+            self.wait(self._submit_file("write", path, src.cpu(), 0, 0), key=wait_key)
             return
 
         staging = self._staging_buffers()
@@ -227,7 +232,7 @@ class StorageBackend:
                     buf[:n].copy_(src[off:off + n], non_blocking=True)
                 stream.synchronize()
             # Chunks start at multiples of 64 MiB, so file offsets stay aligned.
-            pending[slot] = self._io_engine.submit_write(path, buf, off, n)
+            pending[slot] = self._submit_file("write", path, buf, off, n)
         for h in pending:
             self.wait(h, key=wait_key)
 
@@ -302,23 +307,48 @@ class StorageBackend:
         stream = torch.cuda.current_stream(out.device)
         staging = self._staging_buffers()
         chunk = self._BASE_STAGING_BYTES
-        copied: list = [None, None]   # per slot: event of its last H2D copy
+        # per slot: its last H2D copy, as (end event, trace id, start event)
+        copied: list = [None, None]
+        # --trace: asked once, later chunks would see this read's own copies
+        busy = self._gpu_busy() if trace.recording else None
         for i, off in enumerate(range(0, nbytes, chunk)):
             slot = i % 2
             if copied[slot] is not None:
                 with stat.timed(f"transfer.h2d.{kind}"):
-                    copied[slot].synchronize()   # staging buffer free again
+                    self._wait_staging_copies([copied[slot]])   # staging buffer free again
+                    copied[slot] = None
             n = min(chunk, nbytes - off)
             buf = staging[slot]
             # Chunks start at multiples of 64 MiB, so file offsets stay aligned.
-            self.wait(self._io_engine.submit_read(path, buf, off, n), key=f"ssd.host.read.{kind}")
+            self.wait(self._submit_file("read", path, buf, off, n, gpu_busy=busy),
+                      key=f"ssd.host.read.{kind}")
             with stat.timed(f"transfer.h2d.{kind}"):
+                copy_id = start = None
+                if trace.recording:   # the copy's own duration, for the replay
+                    copy_id = f"s{self._n_trace_copies}"
+                    self._n_trace_copies += 1
+                    trace.event("copy.submit", copy=copy_id, queue="staging", holds=1, bytes=n)
+                    start = torch.cuda.Event(enable_timing=True)
+                    start.record(stream)
                 dst[off:off + n].copy_(buf[:n], non_blocking=True)
-                event = torch.cuda.Event()
-                event.record(stream)
-            copied[slot] = event
+                end = torch.cuda.Event(enable_timing=start is not None)
+                end.record(stream)
+            copied[slot] = (end, copy_id, start)
         with stat.timed(f"transfer.h2d.{kind}"):
-            stream.synchronize()
+            self._wait_staging_copies([c for c in copied if c is not None], stream)
+
+    @staticmethod
+    def _wait_staging_copies(copies: list, stream: Optional[torch.cuda.Stream] = None) -> None:
+        """Wait for copies of _base_read_to_gpu (the whole stream if given)."""
+        traced = [c for c in copies if c[1] is not None]
+        with trace.copy_wait(copies=[cid for _, cid, _ in traced]):
+            if stream is not None:
+                stream.synchronize()
+            else:
+                for end, _, _ in copies:
+                    end.synchronize()
+        for end, cid, start in traced:
+            trace.event("copy.time", copy=cid, ns=int(start.elapsed_time(end) * 1e6))
 
     def wait_gpu_writes(
         self,
@@ -428,8 +458,9 @@ class StorageBackend:
         assert tensor.is_contiguous(), "host_write requires contiguous tensor"
 
         if not self.uses_ftl:
-            h = self._io_engine.submit_write(
-                self._path(file_id), tensor, 0, tensor.numel() * tensor.element_size()
+            h = self._submit_file(
+                "write", self._path(file_id), tensor, 0,
+                tensor.numel() * tensor.element_size(),
             )
             self._handle_keys[h] = "ssd.host.write"
             return h
@@ -465,8 +496,8 @@ class StorageBackend:
 
         key = key or "ssd.host.read"
         with stat.timed(key):
-            h = self._io_engine.submit_read(
-                path, tensor, 0, tensor.numel() * tensor.element_size()
+            h = self._submit_file(
+                "read", path, tensor, 0, tensor.numel() * tensor.element_size()
             )
         self._handle_keys[h] = key
         return h
@@ -481,13 +512,49 @@ class StorageBackend:
             return
         key = key or self._handle_keys.pop(handle, "ssd")
         self._handle_keys.pop(handle, None)
+        io = self._trace_ios.pop(handle, None)
         with stat.timed(key):
+            if io is None or not trace.recording:
+                self._io_engine.wait(handle)
+                return
+            trace.event("file.wait_begin", io=io)
             self._io_engine.wait(handle)
+            trace.event("file.wait_end", io=io)
 
     @timed("ssd")
     def wait_all(self) -> None:
         """Wait for all pending io_uring operations."""
+        self._trace_ios.clear()
+        trace_it = trace.recording and not self.uses_ftl
+        if trace_it:
+            trace.event("file.wait_begin", io=-1)   # -1: every io so far
         self._io_engine.wait_all()
+        if trace_it:
+            trace.event("file.wait_end", io=-1)
+
+    @staticmethod
+    def _gpu_busy() -> bool:
+        """Whether work queued on the current stream is still running."""
+        return torch.cuda.is_available() and not torch.cuda.current_stream().query()
+
+    def _submit_file(
+        self, op: str, path: str, tensor: Tensor, offset: int, nbytes: int,
+        gpu_busy: Optional[bool] = None,
+    ) -> int:
+        """Base: io_uring submit ("read" | "write"), logged for --trace.
+        Returns the handle for wait()."""
+        submit = self._io_engine.submit_read if op == "read" else self._io_engine.submit_write
+        if not trace.recording:
+            return submit(path, tensor, offset, nbytes)
+        io = self._n_trace_ios
+        self._n_trace_ios += 1
+        busy = self._gpu_busy() if gpu_busy is None else gpu_busy
+        trace.event("file.submit", io=io, op=op, file=os.path.basename(path),
+                    offset=offset, bytes=nbytes, gpu_busy=int(busy))
+        h = submit(path, tensor, offset, nbytes)
+        trace.event("file.submit_end", io=io)
+        self._trace_ios[h] = io
+        return h
 
     # ------------------------------------------------------------------
     # File management

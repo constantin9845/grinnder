@@ -311,12 +311,13 @@ class HostBuffer:
         Also waits for gradient row writes started by accumulate_raw.
         """
         self.wait_accumulations()
-        if self._ops is not None:
-            try:
-                self._ops.d2h_synchronize()
-            except RuntimeError:
-                pass  # No pending D2H operations
-        torch.cuda.synchronize(stream)
+        with trace.copy_wait(stream=stream):
+            if self._ops is not None:
+                try:
+                    self._ops.d2h_synchronize()
+                except RuntimeError:
+                    pass  # No pending D2H operations
+            torch.cuda.synchronize(stream)
 
     # ------------------------------------------------------------------
     # Host -> GPU (H2D)
@@ -365,12 +366,13 @@ class HostBuffer:
         Also waits for async_read_raw reads (of pid only, if given).
         """
         self.wait_reads(pid)
-        if self._ops is not None:
-            try:
-                self._ops.h2d_synchronize()
-            except RuntimeError:
-                pass  # No pending H2D operations
-        torch.cuda.synchronize(stream)
+        with trace.copy_wait(stream=stream):
+            if self._ops is not None:
+                try:
+                    self._ops.h2d_synchronize()
+                except RuntimeError:
+                    pass  # No pending H2D operations
+            torch.cuda.synchronize(stream)
 
     # ------------------------------------------------------------------
     # Gather: multiple host partitions -> one GPU tensor

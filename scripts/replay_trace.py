@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Replay one --trace epoch (io_mode=ours, --gds 1 or 2) on a flash die model.
+"""Replay one --trace epoch (io_mode=ours with --gds 1 or 2, or io_mode=base) on a
+flash die model.
 
     python scripts/replay_trace.py time_breakdown_trace_epoch1.jsonl
 
@@ -18,6 +19,23 @@ no GC). A device byte offset maps to a die exactly like the host FTL
 (page index = dev_off // PAGE, channel first, then LUN). All I/Os of a job are
 submitted at once (at most Q in flight); jobs hold the SSD one at a time, as
 with the global cuFile batch lock.
+
+Base traces (--io_mode base: files + DRAM cache, io_uring) use the same die
+model and the same rule: every measured SSD wait is replaced. Differences:
+    - Requests are the engine's: 8 MiB each, at most 64 in flight; a submit call
+      blocks while the ring is full. They are split at --mdts and share the
+      --q NVMe queue. Calls can overlap: there is no lock as for GDS jobs.
+      The CPU cost of the submit calls is left out, like cuFile's for ours.
+    - Files are contiguous on the flash and start on a fresh page run each time
+      they are rewritten (no fragmentation, metadata or journal: favors base).
+    - DRAM <-> GPU copies that run behind the SSD I/O (gather, gradient scatter,
+      uploads) keep their measured duration but are started again on the
+      replay's clock. A faster SSD hides less of them, and the rest shows up in
+      the "copy wait" row. Only what a wait lasted beyond those copies
+      (kernels) stays in "compute".
+    - Kernels still running when an SSD call starts are not modeled that way.
+      The output gives an upper bound for the time this can hide.
+--bounce and --c-sub-ns do not apply to base.
 
 --bounce adds a second replay of the same trace without GDS: the data goes
 through a host bounce buffer, so every I/O gets one extra copy (reads: host ->
@@ -169,6 +187,12 @@ def fmt_n(x: float) -> str:
 CALLER_GDS = ("gds.submit", "gds.wait_begin", "gds.wait_end")
 EPOCH_MARKS = ("epoch.begin", "epoch.end")
 
+# Base file I/O: constants of csrc/cpu/io_uring_engine.cpp and StorageBackend
+FILE_REQ_BYTES = 8 << 20     # kChunk
+FILE_DEPTH = 64              # requests in flight (queue_depth)
+FILE_BLOCK = 4096            # kAlign: a partial last block is its own request
+FILE_ALIGN = 64 * 1024       # files start at a multiple of this (whole flash pages)
+
 
 # ---------------------------------------------------------------------------
 # Parameters
@@ -239,6 +263,9 @@ class Job:
     pre: float = 0.0
     post: float = 0.0
     setup: float = 0.0
+    # base: one file read or write; I/Os = io_uring requests, dev_off is virtual
+    file: bool = False
+    gpu_busy: bool = False       # kernels were running when it was submitted
     # replay state
     submitted: bool = False
     ready: float = 0.0
@@ -253,7 +280,35 @@ class Job:
         return bt
 
 
-CallerEvent = Tuple[int, int, str, Optional[int]]   # (seq, t_ns, ev, job)
+@dataclass
+class Copy:
+    """Base: one DRAM <-> GPU copy running behind the caller."""
+    id: object
+    queue: object                # copies of one queue run one after another
+    holds: bool                  # the queue is busy until the copy is done
+    stream: Optional[int]
+    submit_t: int
+    done_t: Optional[float] = None
+    start_t: float = 0.0         # as measured: submitted and the queue was free
+    cost: Optional[float] = None # measured duration; None: unknown, not modeled
+    # replay state
+    submitted: bool = False
+    start: float = 0.0
+    end: float = 0.0
+
+
+@dataclass
+class CopyWait:
+    """Base: the caller blocked on copies."""
+    begin_t: int
+    stream: object = None                                 # stream id or "all"
+    copies: List[Copy] = field(default_factory=list)      # waited for until done
+    queued: List[Copy] = field(default_factory=list)      # ... until started
+    rest: float = 0.0            # measured wait after the copies were done (kernels)
+
+
+# (seq, t_ns, ev, job id | Copy | CopyWait)
+CallerEvent = Tuple[int, int, str, object]
 
 
 def load_trace(path: str) -> Tuple[Dict[int, Job], List[CallerEvent]]:
@@ -266,6 +321,7 @@ def load_trace(path: str) -> Tuple[Dict[int, Job], List[CallerEvent]]:
     """
     jobs: Dict[int, Job] = {}
     caller: List[CallerEvent] = []
+    base_evs: List[Tuple[int, int, str, dict]] = []
     prog = Progress("load trace", os.path.getsize(path), "MiB", 2**20)
     with open(path) as f:
         for line in f:
@@ -299,12 +355,99 @@ def load_trace(path: str) -> Tuple[Dict[int, Job], List[CallerEvent]]:
                     job.end_t = t
                 if ev in CALLER_GDS:
                     caller.append((e["seq"], t, ev, jid))
+            elif ev.startswith(("file.", "copy.")):
+                base_evs.append((e["seq"], t, ev, a))
             elif ev in EPOCH_MARKS:
                 caller.append((e["seq"], t, ev, None))
-    caller.sort()
+    if any(ev == "file.submit" for _, _, ev, _ in base_evs):
+        load_base(sorted(base_evs, key=lambda x: x[0]), jobs, caller)
+    caller.sort(key=lambda x: x[0])
     derive(jobs)
     prog.close()
     return jobs, caller
+
+
+def file_requests(dev_off: int, nbytes: int) -> List[Io]:
+    """The io_uring requests of one file read or write."""
+    bulk = nbytes - nbytes % FILE_BLOCK
+    reqs = [Io(k, dev_off + off, min(FILE_REQ_BYTES, bulk - off))
+            for k, off in enumerate(range(0, bulk, FILE_REQ_BYTES))]
+    if bulk < nbytes:
+        reqs.append(Io(len(reqs), dev_off + bulk, FILE_BLOCK))
+    return reqs
+
+
+def load_base(evs: List[Tuple[int, int, str, dict]], jobs: Dict[int, Job],
+              caller: List[CallerEvent]) -> None:
+    """Base: jobs, copies and caller events from the file.* and copy.* events."""
+    size: Dict[str, int] = {}
+    for _, _, ev, a in evs:
+        if ev == "file.submit":
+            size[a["file"]] = max(size.get(a["file"], 0), a["offset"] + a["bytes"])
+    addr: Dict[str, int] = {}               # file -> where it is on the flash
+    free = 0
+    copies: Dict[object, Copy] = {}         # in submission order
+    loose: List[Copy] = []                  # done only when their stream is waited for
+    waits: List[Tuple[CopyWait, int]] = []
+    wait: Optional[CopyWait] = None
+
+    for seq, t, ev, a in evs:
+        if ev == "file.submit":
+            f, off = a["file"], a["offset"]
+            if f not in addr or (a["op"] == "write" and off == 0):   # new or replaced file
+                addr[f] = free
+                free += -(-size[f] // FILE_ALIGN) * FILE_ALIGN
+            job = Job(a["io"], op=a["op"], submit_t=t, file=True, gpu_busy=bool(a.get("gpu_busy")))
+            job.batch(0).ios = file_requests(addr[f] + off, a["bytes"])
+            jobs[job.id] = job
+            caller.append((seq, t, ev, job.id))
+        elif ev in ("file.submit_end", "file.wait_begin", "file.wait_end"):
+            caller.append((seq, t, ev, a["io"]))
+        elif ev == "copy.submit":
+            c = Copy(a["copy"], a["queue"], bool(a["holds"]), a.get("stream"), t)
+            copies[c.id] = c
+            if not c.holds:
+                loose.append(c)
+            caller.append((seq, t, ev, c))
+        elif ev == "copy.done":
+            if a["copy"] in copies:
+                copies[a["copy"]].done_t = t
+        elif ev == "copy.time":
+            if a["copy"] in copies:
+                copies[a["copy"]].cost = float(a["ns"])
+        elif ev == "copy.wait_begin":
+            wait = CopyWait(t, a.get("stream"),
+                            [copies[i] for i in a.get("copies", ()) if i in copies])
+            caller.append((seq, t, ev, wait))
+        elif ev == "copy.synced":
+            c = copies.get(a["copy"])
+            if wait is not None and c is not None:
+                # A task that holds the pool thread is done; another one has
+                # only been put on its stream.
+                (wait.copies if c.holds else wait.queued).append(c)
+        elif ev == "copy.wait_end" and wait is not None:
+            if wait.stream is not None:
+                mine = [c for c in loose if wait.stream in ("all", c.stream)]
+                wait.copies += mine
+                loose = [c for c in loose if c not in mine]
+            waits.append((wait, t))
+            caller.append((seq, t, ev, wait))
+            wait = None
+
+    # Durations without the time queued behind earlier copies
+    queue_free: Dict[object, float] = {}
+    for c in copies.values():
+        c.start_t = max(float(c.submit_t), queue_free.get(c.queue, 0.0))
+        if c.cost is not None:
+            c.done_t = c.start_t + c.cost
+        elif c.done_t is not None:
+            c.cost = max(0.0, c.done_t - c.start_t)
+        if c.holds and c.done_t is not None:
+            queue_free[c.queue] = c.done_t
+    for w, end_t in waits:
+        copied = max([w.begin_t] + [c.done_t for c in w.copies if c.done_t is not None]
+                     + [c.start_t for c in w.queued])
+        w.rest = max(0.0, end_t - copied)
 
 
 def derive(jobs: Dict[int, Job]) -> None:
@@ -352,7 +495,7 @@ def all_ios(job: Job, p: Params) -> List[Io]:
     for b in sorted(job.batches):
         ios += sorted(job.batches[b].ios, key=lambda io: io.io)   # io_done is completion order
     for io in ios:
-        if io.dev_off < 0 or io.dev_off + io.bytes > p.capacity:
+        if not job.file and (io.dev_off < 0 or io.dev_off + io.bytes > p.capacity):
             raise ValueError(
                 f"job {job.id}: I/O at dev_off={io.dev_off} ({io.bytes} B) is outside the "
                 f"device ({p.capacity} B); check --page/--nch/--nlun/--pages-per-block/--blocks"
@@ -380,6 +523,7 @@ class LunStats:
     other_ns: float = 0.0
     busy_ns: float = 0.0        # LUN busy time, summed over LUNs
     active_ns: float = 0.0      # time with at least one command in flight
+    busy_until: float = 0.0     # last completion so far
 
     def summary(self, p: Params, elapsed_ns: float) -> dict:
         n = self.cmds
@@ -411,13 +555,17 @@ class DieModel:
 
     def run(self, ios: List[Io], t: float, q: int, c_sub: float,
             ready: Optional[List[float]] = None,
-            done: Optional[List[float]] = None) -> float:
+            done: Optional[List[float]] = None,
+            inflight: Optional[List[float]] = None) -> float:
         """Run ios submitted from t; returns the last completion.
         ready[k]: I/O k cannot start before it (bounce writes: copy done).
-        done: filled with each I/O's completion time."""
+        done: filled with each I/O's completion time.
+        inflight: completion times in the NVMe queue, kept by the caller when
+        calls overlap (base). Entries already completed do not delay anything."""
         p = self.p
         nxt = self.next_avail
-        inflight: List[float] = []          # completion times: the NVMe queue
+        if inflight is None:
+            inflight = []
         end = t
         if not ios:
             return end
@@ -461,12 +609,18 @@ class DieModel:
             st.self_ns += (depth - 1) * lat
             st.other_ns += io_end - arrive - depth * lat
             st.busy_ns += n * lat
-            # Commands arrive in order and jobs do not overlap, so `end` is
-            # how far this job has kept the SSD busy so far.
+            # Commands arrive in order, so busy_until is how far the op has
+            # kept the SSD busy so far.
+            if io_end > st.busy_until:
+                st.active_ns += io_end - max(arrive, st.busy_until)
+                st.busy_until = io_end
             if io_end > end:
-                st.active_ns += io_end - max(arrive, end)
                 end = io_end
         return end
+
+
+def is_base(jobs: Dict[int, Job]) -> bool:
+    return any(j.file for j in jobs.values())
 
 
 def io_groups(ios: List[Io]) -> List[List[int]]:
@@ -560,17 +714,62 @@ class Simulator:
         return job.end
 
 
+class FileSimulator(Simulator):
+    """Base: file reads/writes through one io_uring, no lock between them, and
+    the DRAM <-> GPU copies running behind the caller."""
+
+    def __init__(self, jobs: Dict[int, Job], p: Params):
+        super().__init__(jobs, p)
+        self.ring: List[float] = []         # completion times of the requests
+        self.nvme: List[float] = []         # ... of the NVMe commands
+        self.queue_free: Dict[object, float] = {}
+
+    def submit_file(self, job: Job, t: float) -> float:
+        """Submit the job's requests from t. Returns when the submit call
+        returns: once the last request has a free slot in the ring."""
+        job.enq = job.end = t
+        for req in job.batch(0).ios:
+            if len(self.ring) >= FILE_DEPTH:
+                t = max(t, heapq.heappop(self.ring))
+            end = self.dies.run(split_to_mdts([req], self.p.mdts), t, self.p.q, 0.0,
+                                inflight=self.nvme)
+            heapq.heappush(self.ring, end)
+            job.end = max(job.end, end)
+        job.submitted = job.complete = True
+        self.lock_free_at = max(self.lock_free_at, job.end)
+        if self.prog is not None:
+            self.prog.add(len(job.batch(0).ios))
+        return t
+
+    def submit_copy(self, c: Copy, t: float) -> None:
+        c.start = max(t, self.queue_free.get(c.queue, 0.0))
+        c.end = c.start + (c.cost or 0.0)
+        c.submitted = True
+        if c.holds:
+            self.queue_free[c.queue] = c.end
+
+    def copies_done(self, w: CopyWait) -> float:
+        """When the copies of the wait are done. Copies of unknown duration are
+        left out: their measured wait is still in w.rest."""
+        return max([c.end for c in w.copies if c.submitted and c.cost is not None]
+                   + [c.start for c in w.queued if c.submitted], default=0.0)
+
+
 def replay(jobs: Dict[int, Job], caller: List[CallerEvent], p: Params,
            allow_orphans: bool = False, label: str = "replay") -> dict:
     for j in jobs.values():                     # replay state, so replay() can run again
         j.submitted = j.complete = False
         j.ready = j.enq = j.end = 0.0
-    sim = Simulator(jobs, p)
+    base = is_base(jobs)
+    sim = FileSimulator(jobs, p) if base else Simulator(jobs, p)
     sim.prog = Progress(label, sum(len(b.ios) for j in jobs.values() if j.submit_t is not None
                                    for b in j.batches.values()), "I/Os")
     time = 0.0
     exposed = 0.0
     exposed_op: Dict[str, float] = {}
+    copy_wait = 0.0             # base: blocked on DRAM <-> GPU copies
+    hidden_max = 0.0            # base: SSD time saved while kernels were running
+    block_t, block_stall = 0, 0.0   # base: the SSD call the caller is in
     in_wait = False
     prev_t: Optional[int] = None
     n_waits = n_orphans = n_overlap = 0
@@ -611,6 +810,43 @@ def replay(jobs: Dict[int, Job], caller: List[CallerEvent], p: Params,
         elif ev == "gds.wait_end":
             in_wait = False
 
+        elif ev in ("file.submit", "file.wait_begin"):
+            if in_wait:
+                n_overlap += 1
+            in_wait = True
+            if ev == "file.submit":
+                op = jobs[jid].op
+                until = sim.submit_file(jobs[jid], time)
+            else:
+                n_waits += 1
+                waited = [jobs[jid]] if jid >= 0 else [j for j in jobs.values() if j.submitted]
+                op = waited[0].op if jid >= 0 else "other"
+                until = max((j.end for j in waited), default=time)
+            block_t, block_stall = t, max(0.0, until - time)
+            exposed += block_stall
+            exposed_op[op] = exposed_op.get(op, 0.0) + block_stall
+            time += block_stall
+
+        elif ev in ("file.submit_end", "file.wait_end"):
+            in_wait = False
+            if jid >= 0 and jobs[jid].gpu_busy:
+                hidden_max += max(0.0, (t - block_t) - block_stall)
+
+        elif ev == "copy.submit":
+            sim.submit_copy(jid, time)
+
+        elif ev == "copy.wait_begin":
+            if in_wait:
+                n_overlap += 1
+            in_wait = True
+            stall = max(0.0, sim.copies_done(jid) - time)
+            copy_wait += stall
+            time += stall
+
+        elif ev == "copy.wait_end":
+            in_wait = False
+            time += jid.rest                    # not the copies: kernels, as measured
+
         elif ev == "epoch.end":
             replay_epoch = time
 
@@ -625,6 +861,7 @@ def replay(jobs: Dict[int, Job], caller: List[CallerEvent], p: Params,
     n_ios = sum(len(b.ios) for j in jobs.values() for b in j.batches.values())
     n_bytes = sum(io.bytes for j in jobs.values() for b in j.batches.values() for io in b.ios)
     return {
+        "io_mode": "base" if base else "ours",
         "jobs": len(jobs),
         "reads": sum(1 for j in jobs.values() if j.op == "read"),
         "writes": sum(1 for j in jobs.values() if j.op == "write"),
@@ -635,7 +872,9 @@ def replay(jobs: Dict[int, Job], caller: List[CallerEvent], p: Params,
         "overlapping_waits": n_overlap,
         "ssd_wait_ns": exposed,
         "ssd_wait_by_op": exposed_op,
-        "compute_ns": replay_epoch - exposed,   # caller time outside waits, from the trace
+        "copy_wait_ns": copy_wait,              # base: DRAM <-> GPU copies the SSD did not hide
+        "kernels_hidden_max_ns": hidden_max,    # base: at most this much is missing
+        "compute_ns": replay_epoch - exposed - copy_wait,   # caller time outside waits, from the trace
         "epoch_ns": replay_epoch,
         # per job: ready to go (enq) -> data in place, mean
         "job_ns_mean": (sum(j.end - j.enq for j in done_jobs) / len(done_jobs)) if done_jobs else 0.0,
@@ -695,19 +934,25 @@ def die_balance(jobs: Dict[int, Job], p: Params) -> dict:
 # --compute: what the caller does outside the SSD waits
 # ---------------------------------------------------------------------------
 
-def compute_breakdown(path: str) -> dict:
+WAIT_BEGIN = ("gds.wait_begin", "file.submit", "file.wait_begin", "copy.wait_begin")
+WAIT_END = ("gds.wait_end", "file.submit_end", "file.wait_end", "copy.wait_end")
+
+
+def compute_breakdown(path: str, caller: Optional[List[CallerEvent]] = None) -> dict:
     """Caller time outside gds waits, by phase and by innermost breakdown timer.
 
     Each stretch between two caller events goes to the innermost timer open
     on the thread of the event that ends it (else on the thread of the event
     before), and to the current phase. Exclusive times: they add up to the
-    "compute" row of the replay.
+    "compute" row of the replay. Base: caller (from load_trace) gives the part
+    of each copy wait that was not spent on the copies, which counts here too.
 
     Also: calls per timer, the longest single stretches (one-off stalls such
     as a trace flush, which the recording thread does inline), and the rows
     the host FTL translated, from the "job" events of gathers and gradient
     row writes.
     """
+    rest = {seq: w.rest for seq, _, ev, w in caller or () if ev == "copy.wait_end"}
     evs = []
     prog = Progress("compute: read trace", os.path.getsize(path), "MiB", 2**20)
     with open(path) as f:
@@ -718,7 +963,8 @@ def compute_breakdown(path: str) -> dict:
                 continue
             e = json.loads(line)
             ev = e["ev"]
-            if ev.startswith("gds.") and ev not in ("gds.wait_begin", "gds.wait_end"):
+            if (ev.startswith(("gds.", "file.", "copy."))
+                    and ev not in WAIT_BEGIN and ev not in WAIT_END):
                 continue                     # worker events, and submit (no timer change)
             a = e.get("args") or {}
             evs.append((e["seq"], e["t_ns"], e["tid"], ev, a))
@@ -739,8 +985,8 @@ def compute_breakdown(path: str) -> dict:
     rows = 0
     for seq, t, tid, ev, a in evs:
         prog.add()
-        if prev_t is not None and not in_wait and t > prev_t:
-            dt = t - prev_t
+        dt = 0 if prev_t is None else rest.get(seq, 0) if in_wait else t - prev_t
+        if dt > 0:
             st = stacks.get(tid) or stacks.get(prev_tid) or []
             key = st[-1] if st else "(no timer)"
             by_key[key] = by_key.get(key, 0.0) + dt
@@ -768,9 +1014,9 @@ def compute_breakdown(path: str) -> dict:
                 rows += int(a.get("target_rows", 0)) + int(a.get("boundary_rows", 0))
             elif a.get("what") == "write.gradient.rows":
                 rows += int(a.get("rows", 0))
-        elif ev == "gds.wait_begin":
+        elif ev in WAIT_BEGIN:
             in_wait = True
-        elif ev == "gds.wait_end":
+        elif ev in WAIT_END:
             in_wait = False
         elif ev == "epoch.end":
             break
@@ -889,10 +1135,15 @@ def _run(a: argparse.Namespace, p: Params) -> int:
     if not any(j.submit_t is not None for j in jobs.values()):
         # --gds 0 (NVMe passthrough) shares the wait function, so its traces
         # have gds.wait_begin / gds.wait_end but no submit or I/O events.
-        print("error: this trace has no gds.submit / gds.io_done events, so there are no SSD "
-              "I/Os to replay. It was recorded without --io_mode ours --gds 1 or 2 (with --gds 0 "
-              "only the waits are logged). Record it again with --io_mode ours --gds 1 --trace "
-              "(or --gds 2).",
+        print("error: this trace has no gds.submit / gds.io_done (ours) or file.submit (base) "
+              "events, so there are no SSD I/Os to replay. With --io_mode ours --gds 0 only the "
+              "waits are logged: record it again with --gds 1 or 2. A base trace recorded before "
+              "file.* events were added has to be recorded again.",
+              file=sys.stderr)
+        return 1
+    base = is_base(jobs)
+    if base and a.bounce:
+        print("error: --bounce compares GDS with a host bounce buffer; base has no GDS path",
               file=sys.stderr)
         return 1
     try:
@@ -908,7 +1159,7 @@ def _run(a: argparse.Namespace, p: Params) -> int:
         print(f"error: {e}", file=sys.stderr)
         return 1
     bal = die_balance(jobs, p)
-    comp = compute_breakdown(a.path) if a.compute else None
+    comp = compute_breakdown(a.path, caller) if a.compute else None
 
     if a.json:
         res["die_balance"] = bal
@@ -921,6 +1172,9 @@ def _run(a: argparse.Namespace, p: Params) -> int:
         return 0
 
     print(f"trace   {a.path}")
+    if base:
+        print(f"mode    base: files contiguous on the flash, up to {FILE_DEPTH} requests of "
+              f"{FILE_REQ_BYTES >> 20} MiB in flight (jobs = file reads/writes, I/Os = requests)")
     print(f"jobs    {res['jobs']} ({res['reads']} read, {res['writes']} write), "
           f"{res['ios']} I/Os, {res['bytes'] / 2**30:.3f} GiB, {res['waits']} waits")
     print(f"params  Q={p.q} MDTS={p.mdts // 1024} KiB c_sub={fmt_t(p.c_sub_ns)}/{p.sub_batch} I/Os "
@@ -932,6 +1186,9 @@ def _run(a: argparse.Namespace, p: Params) -> int:
         for op in ("read", "write", "other"):
             if op in res["ssd_wait_by_op"]:
                 print(f"{'  ' + op:24}{fmt_t(res['ssd_wait_by_op'][op]):>14}")
+        if base:
+            print(f"{'copy wait (exposed)':24}{fmt_t(res['copy_wait_ns']):>14}"
+                  "   (DRAM <-> GPU copies the SSD I/O did not hide)")
         print(f"{'compute (from trace)':24}{fmt_t(res['compute_ns']):>14}")
         print(f"{'epoch time':24}{fmt_t(res['epoch_ns']):>14}")
         print(f"{'job time, mean':24}{fmt_t(res['job_ns_mean']):>14}   (job ready -> data in place)")
@@ -988,6 +1245,13 @@ def _run(a: argparse.Namespace, p: Params) -> int:
             tr = comp["by_timer"].get("ftl.translate.rows", 0.0)
             print(f"  rows translated by the host FTL (gathers + gradient row writes): {r}"
                   f"  -> ftl.translate.rows {tr / r:.0f} ns/row")
+    if res["kernels_hidden_max_ns"]:
+        print(f"\nnote: some SSD calls started while GPU kernels were still running; the epoch "
+              f"could be up to {fmt_t(res['kernels_hidden_max_ns'])} longer than shown")
+    if base and not any(ev == "copy.submit" and c.queue != "staging" for _, _, ev, c in caller):
+        print("\nwarning: no DRAM <-> GPU copies in this trace, so copy time hidden behind the "
+              "slow SSD is missing from the epoch. Rebuild the C++ extension (pip install -e . "
+              "--no-build-isolation) and record the trace again.")
     if res["orphan_waits"]:
         print(f"\nnote: {res['orphan_waits']} wait(s) on jobs from an earlier epoch counted as complete")
     if res["overlapping_waits"]:

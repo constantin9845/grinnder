@@ -29,12 +29,27 @@ Events
     gds.job_end      worker   job, ok
     gds.wait_begin / gds.wait_end   caller blocked on job
 
-Only the GDS path has I/O events; with --gds 0 the trace has the Python
-events plus gds.wait_begin / gds.wait_end (the NVMe jobs share the wait).
+  Base only (--io_mode base), file I/O, from grinnder/storage/backend.py:
+    file.submit      caller   io, op (read|write), file, offset, bytes, gpu_busy
+                              (1: kernels were still running on the current stream)
+    file.submit_end  caller   io (the submit call blocks while the io_uring queue is full)
+    file.wait_begin / file.wait_end   caller blocked on io
+  Base only, DRAM <-> GPU copies running behind the caller's file I/O:
+    copy.submit      caller   copy, queue, holds, stream, bytes (see trace_copy_submit
+                              in async_transfer.cu; staging copies of read_to_gpu are
+                              logged by the backend, with queue "staging")
+    copy.done        worker   copy
+    copy.time        caller   copy, ns (staging copies: duration measured on the GPU)
+    copy.wait_begin / copy.wait_end   caller blocked; stream (id or "all") or copies
+    copy.synced      caller   copy: the pool task that wait was for
+
+With --io_mode ours --gds 0 there are no I/O events, only the Python events
+plus gds.wait_begin / gds.wait_end (the NVMe jobs share the wait).
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import threading
@@ -49,6 +64,7 @@ class Trace:
     def __init__(self):
         self.enabled = False      # --trace given
         self.recording = False    # inside an epoch
+        self.base = False         # io_mode=base (set by StorageBackend)
         self._ops = None
         self._pattern: Optional[str] = None
         self._file = None
@@ -113,6 +129,25 @@ class Trace:
             self._n_since_check = 0
             if self._ops.trace_pending() >= _FLUSH_EVERY:
                 self.flush()
+
+    @contextlib.contextmanager
+    def copy_wait(self, stream=None, copies=None):
+        """Around a wait for DRAM <-> GPU copies (base only, else a no-op).
+        stream: the CUDA stream waited for, or "all". copies: ids of the
+        copies waited for. A C++ pool wait inside logs its own copy.synced."""
+        if not (self.recording and self.base):
+            yield
+            return
+        args = {}
+        if stream is not None:
+            args["stream"] = stream if isinstance(stream, str) else stream.stream_id
+        if copies is not None:
+            args["copies"] = list(copies)
+        self.event("copy.wait_begin", **args)
+        try:
+            yield
+        finally:
+            self.event("copy.wait_end")
 
     def flush(self) -> None:
         # Drain and write under one lock, so the file stays in seq order.

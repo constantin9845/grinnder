@@ -16,7 +16,7 @@ from typing import Dict, List, Literal, Optional, Set, Tuple
 import torch
 
 from grinnder.buffer.host import HostBuffer
-from grinnder.stats import stat, timed
+from grinnder.stats import stat, timed, trace
 from grinnder.storage.backend import StorageBackend
 from grinnder.utils import get_available_host_memory
 
@@ -768,17 +768,19 @@ class PartitionCache:
         ops = self._copy_ops()
         if ops is None:
             return
-        try:
-            (ops.h2d_synchronize if which == "h2d" else ops.d2h_synchronize)()
-        except RuntimeError:
-            pass  # nothing pending
+        with trace.copy_wait():
+            try:
+                (ops.h2d_synchronize if which == "h2d" else ops.d2h_synchronize)()
+            except RuntimeError:
+                pass  # nothing pending
 
     def _sync_transfers(self) -> None:
         """Wait for every pending DRAM <-> GPU copy (gathers, scatters, uploads)."""
         self._wait_pool("d2h")
         self._wait_pool("h2d")
         if torch.cuda.is_available():
-            torch.cuda.synchronize()
+            with trace.copy_wait(stream="all"):
+                torch.cuda.synchronize()
         self._inflight_gather_keys = set()
         self._inflight_gather_bytes = 0
         self._inflight_scatter_bytes = 0
