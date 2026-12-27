@@ -44,26 +44,69 @@ def max_epochs(space: Dict[str, int], limit: float) -> int:
     return max(0, int((limit - space["once"]) // space["epoch"]))
 
 
-def print_fit(sizes: Sequence[int], expanded: Sequence[int], nnz: Sequence[int], feat: int,
-              classes: int, layers: int, limit: float,
-              hidden: Sequence[int] = (256, 128, 64, 32)) -> Optional[int]:
-    """Table of hidden sizes against the limit (io_mode='ours', GB = 10^9).
-    Returns the largest hidden size that fits one epoch, else None."""
+def gpu_peak(sizes: Sequence[int], expanded: Sequence[int], nnz: Sequence[int],
+             copies: Sequence[int], dims: Sequence[int], pool_size: int = 2) -> int:
+    """Rough GPU bytes at the worst moment of the backward pass (GCN, fp32,
+    io_mode='ours'), without allocator overhead.
+    copies[p]: rows other partitions wrote for p, read together before the sum.
+
+    Per adjacency entry, torch-sparse: col 8 + value 4 + row 8 bytes, then about
+    40 more while it sorts the entries by column, or 8 (that order) + 12
+    (reordered row and value) in the backward product."""
+    worst = 0
+    parts = len(sizes)
+    for layer in range(len(dims) - 1):
+        d_in, d_out = 4 * dims[layer], 4 * dims[layer + 1]
+        last = layer == len(dims) - 2
+        for p in range(parts):
+            e = expanded[p]
+            hold = 0                            # loaded ahead for the next partition
+            if pool_size > 1 and p + 1 < parts and layer > 0:
+                hold = expanded[p + 1] * d_in
+                if not last:
+                    hold += (sizes[p + 1] + copies[p + 1]) * d_out
+            if not last:
+                hold += sizes[p] * d_out        # gradient of this partition's output
+            worst = max(
+                worst,
+                hold + e * (d_in + d_out) + 60 * nnz[p],        # sort by column
+                hold + e * (d_in + 2 * d_out) + 40 * nnz[p],    # backward product
+                hold + e * (2 * d_in + d_out),                  # backward of the weights
+                e * d_in + (0 if last else copies[p] * d_out) + hold)
+        # forward: input, transformed input and the next partition's input
+        for p in range(parts):
+            ahead = expanded[p + 1] * d_in if pool_size > 1 and p + 1 < parts else 0
+            worst = max(worst, ahead + expanded[p] * (d_in + d_out) + 12 * nnz[p])
+    return worst
+
+
+def print_fit(sizes: Sequence[int], expanded: Sequence[int], nnz: Sequence[int],
+              copies: Sequence[int], feat: int, classes: int, layers: int, limit: float,
+              gpu_limit: float = 0, hidden: Sequence[int] = (256, 128, 64, 32)) -> Optional[int]:
+    """Table of hidden sizes against the limits (io_mode='ours', GB = 10^9).
+    Returns the largest hidden size with one epoch within `limit` and, if
+    gpu_limit is given, --pool_size 1 within gpu_limit; else None."""
     gb = lambda b: f"{b / 1e9:,.0f}"
     print(f"\nSSD space with --io_mode ours, limit {gb(limit)} GB "
           f"({layers} layers, {feat} features, {classes} classes; GB = 10^9 bytes)")
+    print("GPU: rough peak for GCN with --pool_size 2 (default) and 1"
+          + (f", limit {gb(gpu_limit)} GB" if gpu_limit else ""))
     print(f"  {'hidden':>6} {'adjacency':>9} {'features':>8} {'activations':>11} "
-          f"{'gradients':>9} {'1 epoch':>8} {'epochs that fit':>15} {'largest GPU input':>18}")
+          f"{'gradients':>9} {'1 epoch':>8} {'epochs that fit':>15} {'GPU pool 2':>11} "
+          f"{'GPU pool 1':>11}")
     best: Optional[int] = None
     for h in sorted(hidden, reverse=True):
         dims: List[int] = [feat] + [h] * (layers - 1) + [classes]
         s = ssd_space(sizes, expanded, nnz, dims)
         n = max_epochs(s, limit)
-        if n and best is None:
+        gpu = [gpu_peak(sizes, expanded, nnz, copies, dims, pool) for pool in (2, 1)]
+        if best is None and n and (not gpu_limit or gpu[1] <= gpu_limit):
             best = h
-        gpu = 4 * max(expanded) * max(dims[:-1])
+        mark = ["!" if gpu_limit and g > gpu_limit else " " for g in gpu]
         print(f"  {h:>6} {gb(s['adjacency']):>9} {gb(s['features']):>8} "
               f"{gb(s['activations']):>11} {gb(s['gradients']):>9} "
               f"{gb(s['once'] + s['epoch']):>8} {n if n else 'does not fit':>15} "
-              f"{gpu / 1e9:>15.1f} GB")
+              f"{gb(gpu[0]):>7} GB{mark[0]} {gb(gpu[1]):>7} GB{mark[1]}")
+    if gpu_limit:
+        print("  ! = more than the GPU limit")
     return best

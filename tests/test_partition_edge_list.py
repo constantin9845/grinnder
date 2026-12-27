@@ -115,6 +115,17 @@ def test_ssd_space():
     assert ssd_space([1], [1], [1], [1, 1, 1])["epoch"] == 3 * 16384    # whole pages
 
 
+def test_gpu_peak():
+    from grinnder.stats.ssd_space import gpu_peak
+    args = [10, 6], [15, 8], [300, 20], [4, 3]
+    dims = [4, 8, 8, 2]
+    # layer 1, partition 0: input + transformed input, sort of 300 entries, own
+    # output gradient, and with pool 2 partition 1's input and gradient rows
+    one = 15 * (32 + 32) + 60 * 300 + 10 * 32
+    assert gpu_peak(*args, dims, 1) == one
+    assert gpu_peak(*args, dims, 2) == one + 8 * 32 + (6 + 3) * 32
+
+
 def test_cli_and_reuse(tmp_path, monkeypatch):
     # two triangles joined by the edge 2-3
     (tmp_path / "g.txt").write_text("0 1\n1 2\n2 0\n3 4\n4 5\n5 3\n2 3\n")
@@ -126,6 +137,7 @@ def test_cli_and_reuse(tmp_path, monkeypatch):
         return torch.tensor([0, 0, 0, 1, 1, 1])
 
     monkeypatch.setattr(pe, "run_metis", fake_metis)
+    monkeypatch.setattr(pe, "check_installed", lambda method: None)
     args = ["--edges", str(tmp_path / "g.txt"), "--name", "g", "--parts", "2", "--workers", "1",
             "--work", str(tmp_path / "work"), "--out", str(tmp_path / "out")]
     assert pe.main(args) == 0
@@ -139,7 +151,7 @@ def test_cli_and_reuse(tmp_path, monkeypatch):
     assert pe.main(args + ["--redo"]) == 0 and calls == [2, 2]
 
 
-@pytest.mark.parametrize("backend", ["metis", "grinnder"])
+@pytest.mark.parametrize("backend", ["metis", "grinnder", "spinner"])
 def test_real_partitioner(backend):
     if backend == "metis":
         if not (importlib.util.find_spec("torch_sparse") or importlib.util.find_spec("pyg_lib")):

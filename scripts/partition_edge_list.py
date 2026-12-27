@@ -20,6 +20,9 @@ Steps. 1 and 2 are saved and reused by the next run (--redo starts over):
      metis:    what the training scripts use; one thread, lots of RAM
      grinnder: grdpart's partitioner; multithreaded, about 10 bytes per edge
                of step 1, needs a power of 2 partitions, more copies than metis
+     spinner:  same speed and RAM, but balances edges instead of nodes. For
+               graphs with huge hubs (Twitter), where the other two can put a
+               fifth of all edges in one partition, too many for the GPU
   3. The SSD space table (grinnder/stats/ssd_space.py) for --limit-gb.
      Gradients take a row per own and boundary node, so the space depends on
      the hidden size and on how many boundary rows the partitions have.
@@ -245,6 +248,15 @@ def available_gib() -> Optional[float]:
     return None
 
 
+def check_installed(method: str) -> None:
+    """Before the long steps: is the partitioner there in this Python?"""
+    from importlib.util import find_spec
+    need = ("torch_sparse", "pyg_lib") if method == "metis" else ("grdpart",)
+    if not find_spec("torch") or not any(find_spec(m) for m in need):
+        raise SystemExit(f"--partitioner {method} needs torch and {' or '.join(need)}, not found in "
+                         f"{sys.executable}. Is the training environment active?")
+
+
 def run_metis(rowptr, col, parts: int):
     """METIS k-way with the same settings as PyG's ClusterData."""
     import torch
@@ -257,7 +269,8 @@ def run_metis(rowptr, col, parts: int):
         import pyg_lib
         return pyg_lib.partition.metis(rowptr, col, parts, recursive=False)
     except (ImportError, OSError, AttributeError, RuntimeError) as e:
-        raise SystemExit(f"METIS is not available: torch-sparse: {first}; pyg-lib: {e}")
+        raise SystemExit(f"METIS is not available in {sys.executable}: "
+                         f"torch-sparse: {first}; pyg-lib: {e}")
 
 
 def run_grinnder(rowptr, col, parts: int, threads: int):
@@ -269,6 +282,14 @@ def run_grinnder(rowptr, col, parts: int, threads: int):
         rowptr, col, parts, 1.1, 1.0, 50,       # capacity, beta, max_iter
         1e-4, 5, True, True, False, threads,    # halting eps, window, reuse_aware, refine, log
         None)
+
+
+def run_spinner(rowptr, col, parts: int, threads: int):
+    """grdpart's Spinner: every partition gets about the same number of edges."""
+    from grdpart._extension import load_grdpart_ext
+    return load_grdpart_ext().spinner(
+        rowptr, col, parts, 1.1, 1.0, 50,       # capacity, beta, max_iter
+        1e-4, 5, False, threads)                # halting eps, window, log
 
 
 def check_parts(part: np.ndarray, n: int, parts: int) -> None:
@@ -285,7 +306,9 @@ def partition(rowptr: np.ndarray, col: np.ndarray, parts: int, method: str,
     import torch
     n = len(rowptr) - 1
     free = available_gib()
-    need = len(col) * (64 if method == "metis" else 10) / 2 ** 30
+    # metis keeps every coarser copy of the graph, and these graphs shrink slowly:
+    # 80 to 160 bytes per edge by its data structures (Twitter: 185 GiB was too little)
+    need = len(col) * (160 if method == "metis" else 10) / 2 ** 30
     log(f"  {free:.0f} GiB RAM available, rough estimate of the need: {need:.0f} GiB"
         if free is not None else f"  rough estimate of the RAM needed: {need:.0f} GiB")
     if free is not None and need > free:
@@ -293,7 +316,11 @@ def partition(rowptr: np.ndarray, col: np.ndarray, parts: int, method: str,
             + ("; --partitioner grinnder needs far less" if method == "metis" else ""))
     rp = torch.from_numpy(np.array(rowptr, dtype=np.int64))
     c = torch.from_numpy(np.array(col, dtype=np.int64))
-    part = run_metis(rp, c, parts) if method == "metis" else run_grinnder(rp, c, parts, threads)
+    if method == "metis":
+        part = run_metis(rp, c, parts)
+    else:
+        run = run_grinnder if method == "grinnder" else run_spinner
+        part = run(rp, c, parts, threads)
     part = part.cpu().numpy().astype(np.int64)
     check_parts(part, n, parts)
     return part.astype(np.int16)
@@ -387,16 +414,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--edges", required=True, help="edge list: text, .gz, .bz2, .mtx or .npy")
     ap.add_argument("--name", required=True, help="graph name, used in the file names")
     ap.add_argument("--parts", type=int, default=64, help="number of partitions (default 64)")
-    ap.add_argument("--partitioner", choices=["metis", "grinnder"], default="metis",
+    ap.add_argument("--partitioner", choices=["metis", "grinnder", "spinner"],
+                    default="metis",
                     help="metis (default) as in the training scripts, or grinnder: less RAM, "
-                         "multithreaded, more copies")
+                         "multithreaded, more copies; or spinner: as grinnder, but balances edges")
     ap.add_argument("--work", help="folder for the prepared graph (default data/<name>)")
     ap.add_argument("--out", default="data/grinnder_partitions",
                     help="folder for the result (default data/grinnder_partitions)")
     ap.add_argument("--workers", type=int, default=min(16, os.cpu_count() or 1),
-                    help="processes that parse text, threads of the grinnder partitioner")
+                    help="processes that parse text, threads of grinnder and spinner")
     ap.add_argument("--limit-gb", type=float, default=450,
                     help="SSD size in GB (10^9 bytes) for the space table (default 450)")
+    ap.add_argument("--gpu-gb", type=float, default=0,
+                    help="GPU memory in GB, to mark what does not fit in the table (e.g. 24)")
     ap.add_argument("--feat-dim", type=int, default=128,
                     help="input features per node, for the space table (default 128)")
     ap.add_argument("--num-classes", type=int, default=16, help="for the space table (default 16)")
@@ -420,6 +450,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                                 for x in ("rowptr", "col", "nodes"))
     f_part = os.path.join(work, f"{tag}_part.npy")
     f_out = os.path.join(a.out, f"{tag}.pt")
+
+    if a.redo or not os.path.isfile(f_rowptr) or not os.path.isfile(f_part):
+        check_installed(a.partitioner)
 
     # rowptr is written last: it marks a finished step 1
     if os.path.isfile(f_rowptr) and not a.redo:
@@ -465,8 +498,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     log(f"  partition sizes {min(sizes):,} to {max(sizes):,}; largest adjacency {max(nnz):,} "
         f"edges; {sum(extra):,} copies, {sum(extra) / n:.2f} per row")
     from grinnder.stats.ssd_space import print_fit
-    best = print_fit(sizes, expanded, nnz, a.feat_dim, a.num_classes, a.num_layers,
-                     a.limit_gb * 1e9)
+    copies = [sum(len(row[p]) for row in boundaries if row[p] is not None)
+              for p in range(a.parts)]
+    best = print_fit(sizes, expanded, nnz, copies, a.feat_dim, a.num_classes, a.num_layers,
+                     a.limit_gb * 1e9, a.gpu_gb * 1e9)
     print(f"  largest hidden size that fits: {best}\n" if best else
           "  none of these fits: try fewer --parts or a smaller --feat-dim\n", flush=True)
     if a.check_only:
