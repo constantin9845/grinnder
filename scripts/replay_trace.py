@@ -242,11 +242,11 @@ BASE_GRAD_JOBS = ("file.write.gradient", "file.read.gradient")
 @dataclass
 class Params:
     q: int = 1023
-    mdts: int = 128 * 1024
-    c_sub_ns: float = 0.0        # per submit call
+    mdts: int = 128 * 1024 * 2
+    c_sub_ns: float = 870.0      # per submit call
     sub_batch: int = 128         # I/Os per submit call
-    read_lat_ns: float = 40_000.0
-    write_lat_ns: float = 200_000.0
+    read_lat_ns: float = 80_000.0
+    write_lat_ns: float = 1_200_000.0
     link_gbps: float = 7.88       # SSD link bandwidth per direction; 1 GB/s = 1 byte/ns
     page: int = 16384
     nch: int = 8
@@ -255,7 +255,7 @@ class Params:
     blocks: int = 1024
     bounce: bool = False         # no GDS: one host <-> GPU copy per I/O
     copy_gbps: float = 25.0
-    copy_ns: float = 3000.0
+    copy_ns: float = 1629.0
     ssd_dram_gbps: float = 0.0   # 0: SSD DRAM accesses take no time
 
     @property
