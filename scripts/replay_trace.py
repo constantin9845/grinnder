@@ -64,11 +64,13 @@ only; needs --partition-cache, the .pt file of the same graph and partitions).
       and no gain from adding fewer rows on the GPU.
 Die balance and LUN parallelism then describe the replay with the SSD DRAM.
 
-The gradient I/O section (ours traces) counts what the die model charges for the
-gradient jobs, per kind and in total: NVMe commands (I/Os after the MDTS split),
-flash page reads and flash page programs (one per page an I/O touches, as in the
-die model), and their share of all jobs. With --ssd-dram it is shown for both
-replays.
+The gradient I/O section counts what the die model charges for the gradient jobs,
+per kind and in total: NVMe commands (I/Os after the MDTS split), flash page
+reads and flash page programs (one per page an I/O touches, as in the die model),
+and their share of all jobs. With --ssd-dram it is shown for both replays.
+Ours: the jobs of the gradient "job" events. Base: the reads and writes of the
+grad_* files, i.e. gradient partitions the partition cache spilled and read back
+(a cache big enough to hold every gradient has none).
 
 The die-balance section shows where the die-model time comes from: page ops vs
 distinct pages (I/Os touching the same page again), and the busiest die vs the
@@ -226,6 +228,10 @@ FILE_REQ_BYTES = 8 << 20     # kChunk
 FILE_DEPTH = 64              # requests in flight (queue_depth)
 FILE_BLOCK = 4096            # kAlign: a partial last block is its own request
 FILE_ALIGN = 64 * 1024       # files start at a multiple of this (whole flash pages)
+# Base gradient files: HostBuffer(file_prefix="grad_l<l>") -> grad_l<l>_p<pid>.pt, written
+# when the partition cache spills a partly summed gradient and read when it comes back
+BASE_GRAD_PREFIX = "grad_"
+BASE_GRAD_JOBS = ("file.write.gradient", "file.read.gradient")
 
 
 # ---------------------------------------------------------------------------
@@ -443,6 +449,8 @@ def load_base(evs: List[Tuple[int, int, str, dict]], jobs: Dict[int, Job],
                 free += -(-size[f] // FILE_ALIGN) * FILE_ALIGN
             job = Job(a["io"], op=a["op"], submit_t=t, file=True, gpu_busy=bool(a.get("gpu_busy")))
             job.batch(0).ios = file_requests(addr[f] + off, a["bytes"])
+            if f.startswith(BASE_GRAD_PREFIX):     # spilled gradient partition
+                job.grad = {"what": f"file.{a['op']}.gradient", "file": f}
             jobs[job.id] = job
             caller.append((seq, t, ev, job.id))
         elif ev in ("file.submit_end", "file.wait_begin", "file.wait_end"):
@@ -1388,7 +1396,7 @@ def print_grad_io(g: dict, title: str) -> None:
         print(f"  {label:22}{d['jobs']:>10,}{d['commands']:>16,}"
               f"{d['pages_read']:>16,}{d['pages_programmed']:>18,}")
 
-    known = [k for k in GRAD_JOBS + GRAD_DEDUP_JOBS if k in g["by_kind"]]
+    known = [k for k in GRAD_JOBS + GRAD_DEDUP_JOBS + BASE_GRAD_JOBS if k in g["by_kind"]]
     for k in known + sorted(set(g["by_kind"]) - set(known)):
         row(k, g["by_kind"][k])
     row("total", g["total"])
@@ -1504,7 +1512,7 @@ def _run(a: argparse.Namespace, p: Params) -> int:
             Progress.end_line()
             print(f"error: {e}", file=sys.stderr)
             return 1
-    grad = grad_io(jobs, p)                          # base: file jobs, no gradient tag
+    grad = grad_io(jobs, p)
     grad_hot = grad_io(hot_jobs, p) if hot else None
     try:
         res = replay(jobs, caller, p, allow_orphans=a.allow_orphan_waits,
@@ -1530,8 +1538,7 @@ def _run(a: argparse.Namespace, p: Params) -> int:
         (bres if hot else res)["die_balance"] = bal
         if comp is not None:
             res["compute_breakdown"] = comp
-        if not base:
-            res["gradient_io"] = grad
+        res["gradient_io"] = grad
         if hot:
             bres["hot_rows"] = hot
             bres["gradient_io"] = grad_hot
@@ -1594,13 +1601,12 @@ def _run(a: argparse.Namespace, p: Params) -> int:
                   f"{'D2H ' + fmt_t(bres['copy_busy_ns']['d2h']):>16}")
         print("(job time: from a job being ready to its data being in place, mean over jobs)")
 
-    if base:
-        print("\ngradient I/O: not available for base traces (file jobs carry no gradient tag)")
-    else:
-        rule = "commands after the MDTS split, one page op per page an I/O touches"
-        print_grad_io(grad, ("flash only; " if hot else "") + rule)
-        if hot:
-            print_grad_io(grad_hot, "with the SSD DRAM; hot rows never reach the flash")
+    rule = ("commands after the MDTS split, one page op per page an I/O touches"
+            + ("; gradient = grad_* files the partition cache spilled and read back"
+               if base else ""))
+    print_grad_io(grad, ("flash only; " if hot else "") + rule)
+    if hot:
+        print_grad_io(grad_hot, "with the SSD DRAM; hot rows never reach the flash")
 
     print("\ndie balance (per job, all I/Os at once on idle dies, summed over jobs"
           + ("; with the SSD DRAM)" if hot else ")"))

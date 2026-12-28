@@ -752,3 +752,35 @@ def test_cli_gradient_io_with_ssd_dram(tmp_path, capsys):
                                            "pages_read": 1, "pages_programmed": 2}
     assert res["ssd_dram"]["gradient_io"]["total"] == {"jobs": 2, "commands": 1,
                                                        "pages_read": 0, "pages_programmed": 1}
+
+
+def test_base_gradient_io_is_the_grad_files(tmp_path):
+    w = TraceWriter(tmp_path / "t.jsonl")
+    w.ev(0, "epoch.begin", epoch=1)
+    # a spilled gradient partition, written and read back: 256 KiB = 2 commands, 16 pages
+    file_io(w, 0, "write", 0, 0, 0, 0, file="grad_l1_p0.pt", nbytes=16 * PAGE)
+    file_io(w, 1, "read", 0, 0, 0, 0, file="grad_l1_p0.pt", nbytes=16 * PAGE)
+    file_io(w, 2, "read", 0, 0, 0, 0, file="feat_l1_p0.pt", nbytes=PAGE)   # not a gradient
+    w.ev(0, "epoch.end", epoch=1)
+    path = w.save()
+    jobs, _ = rt.load_trace(path)
+    g = rt.grad_io(jobs, rt.Params())
+    assert g["by_kind"] == {
+        "file.write.gradient": {"jobs": 1, "commands": 2, "pages_read": 0, "pages_programmed": 16},
+        "file.read.gradient": {"jobs": 1, "commands": 2, "pages_read": 16, "pages_programmed": 0},
+    }
+    assert g["all"] == {"jobs": 3, "commands": 5, "pages_read": 17, "pages_programmed": 16}
+
+
+def test_cli_base_gradient_io(tmp_path, capsys):
+    w = TraceWriter(tmp_path / "t.jsonl")
+    w.ev(0, "epoch.begin", epoch=1)
+    file_io(w, 0, "write", 0, 0, 0, 0, file="grad_l1_p0.pt", nbytes=PAGE)
+    w.ev(0, "epoch.end", epoch=1)
+    path = w.save()
+    assert rt.main([path, "--quiet"]) == 0
+    out = capsys.readouterr().out
+    assert "gradient I/O (commands after the MDTS split" in out and "file.write.gradient" in out
+    assert rt.main([path, "--quiet", "--json"]) == 0
+    res = json.loads(capsys.readouterr().out)
+    assert res["gradient_io"]["total"]["pages_programmed"] == 1
