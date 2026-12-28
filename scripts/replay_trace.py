@@ -64,6 +64,12 @@ only; needs --partition-cache, the .pt file of the same graph and partitions).
       and no gain from adding fewer rows on the GPU.
 Die balance and LUN parallelism then describe the replay with the SSD DRAM.
 
+The gradient I/O section (ours traces) counts what the die model charges for the
+gradient jobs, per kind and in total: NVMe commands (I/Os after the MDTS split),
+flash page reads and flash page programs (one per page an I/O touches, as in the
+die model), and their share of all jobs. With --ssd-dram it is shown for both
+replays.
+
 The die-balance section shows where the die-model time comes from: page ops vs
 distinct pages (I/Os touching the same page again), and the busiest die vs the
 same ops spread evenly over all dies (the headroom for placement).
@@ -1182,6 +1188,43 @@ def die_balance(jobs: Dict[int, Job], p: Params) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# Gradient I/O: commands and flash pages of the gradient jobs
+# ---------------------------------------------------------------------------
+
+def grad_io(jobs: Dict[int, Job], p: Params) -> dict:
+    """What the die model charges for the gradient jobs, per kind (the "what"
+    of their "job" event) and in total, plus the same totals over all jobs.
+
+    commands          I/Os after the MDTS split (one NVMe command each)
+    pages_read        page reads: an I/O costs one per page it touches, even
+                      if another I/O touched that page too (like the die model)
+    pages_programmed  page programs, counted the same way
+    """
+    def zero() -> dict:
+        return {"jobs": 0, "commands": 0, "pages_read": 0, "pages_programmed": 0}
+
+    kinds: Dict[str, dict] = {}
+    total, every = zero(), zero()
+    prog = Progress("gradient I/O", len(jobs), "jobs")
+    for job in jobs.values():
+        prog.add()
+        if not job.batches:
+            continue
+        ios = all_ios(job, p)
+        n_pages = sum(len(pages(io, p.page)) for io in ios)
+        key = "pages_programmed" if (job.op or "read") == "write" else "pages_read"
+        into = [every]
+        if job.grad:
+            into += [total, kinds.setdefault(job.grad["what"], zero())]
+        for d in into:
+            d["jobs"] += 1
+            d["commands"] += len(ios)
+            d[key] += n_pages
+    prog.close()
+    return {"by_kind": kinds, "total": total, "all": every}
+
+
+# ---------------------------------------------------------------------------
 # --compute: what the caller does outside the SSD waits
 # ---------------------------------------------------------------------------
 
@@ -1336,6 +1379,23 @@ def print_lun(op: str, s: dict, p: Params) -> None:
          f"{s['in_flight']:.2f} {name.lower()}s on avg (Little's law)")
 
 
+def print_grad_io(g: dict, title: str) -> None:
+    cols = ("jobs", "commands", "pages_read", "pages_programmed")
+    print(f"\ngradient I/O ({title})")
+    print(f"  {'':22}{'jobs':>10}{'commands':>16}{'pages read':>16}{'pages programmed':>18}")
+
+    def row(label: str, d: dict) -> None:
+        print(f"  {label:22}{d['jobs']:>10,}{d['commands']:>16,}"
+              f"{d['pages_read']:>16,}{d['pages_programmed']:>18,}")
+
+    known = [k for k in GRAD_JOBS + GRAD_DEDUP_JOBS if k in g["by_kind"]]
+    for k in known + sorted(set(g["by_kind"]) - set(known)):
+        row(k, g["by_kind"][k])
+    row("total", g["total"])
+    share = [f"{g['total'][c] / g['all'][c]:.1%}" if g["all"][c] else "-" for c in cols]
+    print(f"  {'share of all jobs':22}{share[0]:>10}{share[1]:>16}{share[2]:>16}{share[3]:>18}")
+
+
 def print_hot_rows(h: dict, p: Params) -> None:
     def size(n: float) -> str:
         return f"{n / 2**30:.2f} GiB" if n >= 2**30 else f"{n / 2**20:.1f} MiB"
@@ -1406,7 +1466,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 1
     Progress.enabled = not a.quiet
     Progress.stage = 0
-    Progress.stages = 3 + bool(a.bounce) + 2 * bool(a.ssd_dram) + 2 * bool(a.compute)
+    Progress.stages = 4 + bool(a.bounce) + 3 * bool(a.ssd_dram) + 2 * bool(a.compute)
     try:
         return _run(a, p)
     finally:
@@ -1444,6 +1504,8 @@ def _run(a: argparse.Namespace, p: Params) -> int:
             Progress.end_line()
             print(f"error: {e}", file=sys.stderr)
             return 1
+    grad = grad_io(jobs, p)                          # base: file jobs, no gradient tag
+    grad_hot = grad_io(hot_jobs, p) if hot else None
     try:
         res = replay(jobs, caller, p, allow_orphans=a.allow_orphan_waits,
                      label="replay (GDS)" if a.bounce else
@@ -1468,8 +1530,11 @@ def _run(a: argparse.Namespace, p: Params) -> int:
         (bres if hot else res)["die_balance"] = bal
         if comp is not None:
             res["compute_breakdown"] = comp
+        if not base:
+            res["gradient_io"] = grad
         if hot:
             bres["hot_rows"] = hot
+            bres["gradient_io"] = grad_hot
         if bres is not None:
             res["ssd_dram" if hot else "bounce"] = bres
         res["params"] = vars(a)
@@ -1528,6 +1593,14 @@ def _run(a: argparse.Namespace, p: Params) -> int:
                   f"{'H2D ' + fmt_t(bres['copy_busy_ns']['h2d']):>16}"
                   f"{'D2H ' + fmt_t(bres['copy_busy_ns']['d2h']):>16}")
         print("(job time: from a job being ready to its data being in place, mean over jobs)")
+
+    if base:
+        print("\ngradient I/O: not available for base traces (file jobs carry no gradient tag)")
+    else:
+        rule = "commands after the MDTS split, one page op per page an I/O touches"
+        print_grad_io(grad, ("flash only; " if hot else "") + rule)
+        if hot:
+            print_grad_io(grad_hot, "with the SSD DRAM; hot rows never reach the flash")
 
     print("\ndie balance (per job, all I/Os at once on idle dies, summed over jobs"
           + ("; with the SSD DRAM)" if hot else ")"))

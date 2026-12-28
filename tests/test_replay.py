@@ -376,9 +376,9 @@ def test_progress_on_stderr_quiet_and_off_for_library_calls(tmp_path, capsys):
     cap = capsys.readouterr()
     json.loads(cap.out)                          # stdout stays pure JSON
     stages = [l.strip("\r").split("  ")[0] for l in cap.err.splitlines() if "done in" in l]
-    assert stages == ["[1/6] load trace", "[2/6] replay (GDS)", "[3/6] replay (bounce)",
-                      "[4/6] die balance", "[5/6] compute: read trace",
-                      "[6/6] compute: walk events"]
+    assert stages == ["[1/7] load trace", "[2/7] gradient I/O", "[3/7] replay (GDS)",
+                      "[4/7] replay (bounce)", "[5/7] die balance",
+                      "[6/7] compute: read trace", "[7/7] compute: walk events"]
     assert rt.main([path, "--quiet"]) == 0
     assert capsys.readouterr().err == ""
     run(path)                                    # library use: no progress
@@ -706,8 +706,9 @@ def test_cli_ssd_dram(tmp_path, capsys):
     assert "gradient rows with k >= 1: 4 of 8 rows (50.0%), 100.0% of the copies" in cap.out
     assert "flash page writes" in cap.out and "difference" in cap.out
     stages = [l.strip("\r").split("  ")[0] for l in cap.err.splitlines() if "done in" in l]
-    assert stages == ["[1/5] load trace", "[2/5] partition cache", "[3/5] replay (flash only)",
-                      "[4/5] replay (SSD DRAM)", "[5/5] die balance"]
+    assert stages == ["[1/7] load trace", "[2/7] partition cache", "[3/7] gradient I/O",
+                      "[4/7] gradient I/O", "[5/7] replay (flash only)",
+                      "[6/7] replay (SSD DRAM)", "[7/7] die balance"]
     assert rt.main(args + ["--json", "--quiet"]) == 0
     out = json.loads(capsys.readouterr().out)
     assert (out["ssd_wait_ns"], out["ssd_dram"]["ssd_wait_ns"]) == (2 * W + R, W)
@@ -716,3 +717,38 @@ def test_cli_ssd_dram(tmp_path, capsys):
     assert rt.main(args[:3]) == 1                              # no partition cache
     assert rt.main(args + ["--bounce"]) == 1
     assert rt.main([path, "--ssd-dram", "lots", "--partition-cache", pt]) == 1
+
+
+def test_gradient_io_counts_commands_and_pages(tmp_path):
+    w = TraceWriter(tmp_path / "t.jsonl")
+    w.ev(0, "epoch.begin", epoch=1)
+    # 256 KiB write = 2 commands at the 128 KiB MDTS, 16 pages programmed
+    grad_job(w, 0, "write.gradient", [(0, 16 * PAGE)], file="grad_l1_from0", bytes=16 * PAGE)
+    # a read inside one page and one across two pages: 2 commands, 3 pages read
+    grad_job(w, 1, "gradient.others", [(0, ROW), (PAGE - ROW, 2 * ROW)], pid=1,
+             files=["grad_l1_from0"], rows=3)
+    one_job(w, 2, "read", submit=0, start=0, ios=[(100 * PAGE, PAGE)],   # not a gradient
+            batch_t0=0, batch_t1=0, end=0)
+    w.ev(0, "epoch.end", epoch=1)
+    jobs, _ = rt.load_trace(w.save())
+    g = rt.grad_io(jobs, rt.Params())
+    assert g["by_kind"] == {
+        "write.gradient": {"jobs": 1, "commands": 2, "pages_read": 0, "pages_programmed": 16},
+        "gradient.others": {"jobs": 1, "commands": 2, "pages_read": 3, "pages_programmed": 0},
+    }
+    assert g["total"] == {"jobs": 2, "commands": 4, "pages_read": 3, "pages_programmed": 16}
+    assert g["all"] == {"jobs": 3, "commands": 5, "pages_read": 4, "pages_programmed": 16}
+
+
+def test_cli_gradient_io_with_ssd_dram(tmp_path, capsys):
+    path, pt = _two_partitions(tmp_path)
+    assert rt.main([path, "--ssd-dram", "1MB", "--partition-cache", pt, "--quiet"]) == 0
+    out = capsys.readouterr().out
+    assert "gradient I/O (flash only;" in out and "gradient I/O (with the SSD DRAM;" in out
+    assert rt.main([path, "--ssd-dram", "1MB", "--partition-cache", pt, "--json", "--quiet"]) == 0
+    res = json.loads(capsys.readouterr().out)
+    # all 4 rows of p0 are hot: p1 writes its own page only, p0 reads nothing
+    assert res["gradient_io"]["total"] == {"jobs": 2, "commands": 3,
+                                           "pages_read": 1, "pages_programmed": 2}
+    assert res["ssd_dram"]["gradient_io"]["total"] == {"jobs": 2, "commands": 1,
+                                                       "pages_read": 0, "pages_programmed": 1}
