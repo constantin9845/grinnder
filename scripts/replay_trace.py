@@ -96,6 +96,7 @@ Options:
                            after (b + 1) calls. 1 = one call per I/O
     --read-lat-ns 40000    page read latency
     --write-lat-ns 200000  page program latency
+    --link-gbps 7.88       SSD link bandwidth per direction, GB/s (0 = unlimited)
     --page 16384 --nch 8 --nlun 8 --pages-per-block 512 --blocks 1024
                            flash geometry (must match FEMU and the host FTL)
     --allow-orphan-waits   a wait on a job submitted before this epoch counts
@@ -246,6 +247,7 @@ class Params:
     sub_batch: int = 128         # I/Os per submit call
     read_lat_ns: float = 40_000.0
     write_lat_ns: float = 200_000.0
+    link_gbps: float = 7.88       # SSD link bandwidth per direction; 1 GB/s = 1 byte/ns
     page: int = 16384
     nch: int = 8
     nlun: int = 8
@@ -809,6 +811,10 @@ class DieModel:
     def __init__(self, p: Params):
         self.p = p
         self.next_avail = [0.0] * p.ndies   # die timelines, global for the whole replay
+        # PCIe is full duplex: reads and writes have independent link timelines.
+        # Each timeline is shared by all I/Os in that direction.
+        self.link_free = {"read": 0.0, "write": 0.0}
+        self.link_busy = {"read": 0.0, "write": 0.0}
         self.stats: Dict[str, LunStats] = {}   # op -> LUN use
 
     def run(self, ios: List[Io], t: float, q: int, c_sub: float,
@@ -838,15 +844,33 @@ class DieModel:
             if len(inflight) >= q:
                 arrive = max(arrive, heapq.heappop(inflight))   # queue full: wait for a slot
             lat = p.lat(io.op)
-            io_end = arrive
+            # Writes cross the SSD link before flash programming; reads cross
+            # it after the last requested page has been read.
+            flash_arrive = arrive
+            if p.link_gbps > 0 and io.op == "write":
+                link_start = max(arrive, self.link_free["write"])
+                link_end = link_start + io.bytes / p.link_gbps
+                self.link_free["write"] = link_end
+                self.link_busy["write"] += io.bytes / p.link_gbps
+                flash_arrive = link_end
+
+            flash_end = flash_arrive
             dies = [die(pg, p) for pg in pages(io, p.page)]
             for d in dies:
-                s = nxt[d] if nxt[d] > arrive else arrive
+                s = nxt[d] if nxt[d] > flash_arrive else flash_arrive
                 s += lat
                 nxt[d] = s
                 st.ops[d] += 1
-                if s > io_end:
-                    io_end = s
+                if s > flash_end:
+                    flash_end = s
+
+            io_end = flash_end
+            if p.link_gbps > 0 and io.op == "read":
+                link_start = max(flash_end, self.link_free["read"])
+                link_end = link_start + io.bytes / p.link_gbps
+                self.link_free["read"] = link_end
+                self.link_busy["read"] += io.bytes / p.link_gbps
+                io_end = link_end
             heapq.heappush(inflight, io_end)
             if done is not None:
                 done.append(io_end)
@@ -865,13 +889,13 @@ class DieModel:
             st.above_ideal += depth > ideal
             st.service_ns += lat
             st.self_ns += (depth - 1) * lat
-            st.other_ns += io_end - arrive - depth * lat
+            st.other_ns += flash_end - flash_arrive - depth * lat
             st.busy_ns += n * lat
             # Commands arrive in order, so busy_until is how far the op has
             # kept the SSD busy so far.
-            if io_end > st.busy_until:
-                st.active_ns += io_end - max(arrive, st.busy_until)
-                st.busy_until = io_end
+            if flash_end > st.busy_until:
+                st.active_ns += flash_end - max(flash_arrive, st.busy_until)
+                st.busy_until = flash_end
             if io_end > end:
                 end = io_end
         return end
@@ -1144,6 +1168,7 @@ def replay(jobs: Dict[int, Job], caller: List[CallerEvent], p: Params,
         "job_ns_mean": (sum(j.end - j.enq for j in done_jobs) / len(done_jobs)) if done_jobs else 0.0,
         "copy_busy_ns": {"h2d": sim.h2d_busy, "d2h": sim.d2h_busy},
         "ssd_dram_busy_ns": sim.dram_busy,
+        "link_busy_ns": dict(sim.dies.link_busy),
         "lun": {op: st.summary(p, elapsed) for op, st in sim.dies.stats.items()},
     }
 
@@ -1429,6 +1454,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--sub-batch", type=int, default=128)
     ap.add_argument("--read-lat-ns", type=float, default=40_000.0)
     ap.add_argument("--write-lat-ns", type=float, default=200_000.0)
+    ap.add_argument("--link-gbps", type=float, default=7.88,
+                    help="SSD link bandwidth per direction in GB/s; 0 disables the cap")
     ap.add_argument("--page", type=int, default=16384)
     ap.add_argument("--nch", type=int, default=8)
     ap.add_argument("--nlun", type=int, default=8)
@@ -1448,7 +1475,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     p = Params(q=a.q, mdts=a.mdts, c_sub_ns=a.c_sub_ns, sub_batch=a.sub_batch,
                read_lat_ns=a.read_lat_ns,
-               write_lat_ns=a.write_lat_ns, page=a.page, nch=a.nch, nlun=a.nlun,
+               write_lat_ns=a.write_lat_ns, link_gbps=a.link_gbps,
+               page=a.page, nch=a.nch, nlun=a.nlun,
                pages_per_block=a.pages_per_block, blocks=a.blocks,
                copy_gbps=a.copy_gbps, copy_ns=a.copy_ns, ssd_dram_gbps=a.ssd_dram_gbps)
     if a.ssd_dram is not None:
@@ -1471,6 +1499,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 1
     if a.copy_gbps <= 0 or a.copy_ns < 0:
         print("error: --copy-gbps must be > 0 and --copy-ns >= 0", file=sys.stderr)
+        return 1
+    if a.link_gbps < 0:
+        print("error: --link-gbps must be >= 0", file=sys.stderr)
         return 1
     Progress.enabled = not a.quiet
     Progress.stage = 0
@@ -1556,6 +1587,7 @@ def _run(a: argparse.Namespace, p: Params) -> int:
           f"{res['ios']} I/Os, {res['bytes'] / 2**30:.3f} GiB, {res['waits']} waits")
     print(f"params  Q={p.q} MDTS={p.mdts // 1024} KiB c_sub={fmt_t(p.c_sub_ns)}/{p.sub_batch} I/Os "
           f"read={fmt_t(p.read_lat_ns)} write={fmt_t(p.write_lat_ns)} "
+          f"link={p.link_gbps:g} GB/s/direction "
           f"dies={p.nch}x{p.nlun} page={p.page // 1024} KiB")
     if bres is None:
         print()
@@ -1569,6 +1601,8 @@ def _run(a: argparse.Namespace, p: Params) -> int:
         print(f"{'compute (from trace)':24}{fmt_t(res['compute_ns']):>14}")
         print(f"{'epoch time':24}{fmt_t(res['epoch_ns']):>14}")
         print(f"{'job time, mean':24}{fmt_t(res['job_ns_mean']):>14}   (job ready -> data in place)")
+        print(f"{'link busy (read/write)':24}"
+              f"{fmt_t(res['link_busy_ns']['read'])} / {fmt_t(res['link_busy_ns']['write'])}")
     else:
         if hot:
             print_hot_rows(hot, p)
