@@ -1588,9 +1588,6 @@ def _run(a: argparse.Namespace, p: Params) -> int:
               "host DRAM", file=sys.stderr)
         return 1
 
-    if res["ftl_saved_ns"]:
-        print(f"{'FTL saved (' + str(p.ftl_threads) + ' thr)':24}{fmt_t(res['ftl_saved_ns']):>14}")
-
 
     hot = None
     if a.ssd_dram:
@@ -1623,6 +1620,11 @@ def _run(a: argparse.Namespace, p: Params) -> int:
             extras.append(("bounce-worst", replay(jobs, caller, pb_worst,
                                                   allow_orphans=a.allow_orphan_waits,
                                                   label="replay (bounce-worst)")))
+
+        if res["ftl_saved_ns"]:
+                print(f"{'FTL saved (' + str(p.ftl_threads) + ' thr)':24}{fmt_t(res['ftl_saved_ns']):>14}")
+
+                
     except OrphanWait as e:
         Progress.end_line()
         print(f"error: {e}", file=sys.stderr)
