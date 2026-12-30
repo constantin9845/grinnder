@@ -408,6 +408,8 @@ def load_trace(path: str) -> Tuple[Dict[int, Job], List[CallerEvent]]:
             elif ev == "job":
                 if a.get("what") in GRAD_JOBS or a.get("what") in GRAD_DEDUP_JOBS:
                     grads[a["job"]] = a
+                if "job" in a and a.get("what"):
+                    caller.append((e["seq"], t, "job_meta", (a["job"], a["what"])))
             elif ev.startswith(("file.", "copy.")):
                 base_evs.append((e["seq"], t, ev, a))
             elif ev in EPOCH_MARKS:
@@ -418,12 +420,8 @@ def load_trace(path: str) -> Tuple[Dict[int, Job], List[CallerEvent]]:
                     caller.append((e["seq"], t, "ftl_begin" if ev == "begin" else "ftl_end", key))
 
             elif ev == "phase":
-                caller.append((e["seq"], t, "phase", a.get("phase")))
-            elif ev == "job":
-                if a.get("what") in GRAD_JOBS or a.get("what") in GRAD_DEDUP_JOBS:
-                    grads[a["job"]] = a
-                if "job" in a and a.get("what"):
-                    caller.append((e["seq"], t, "job_meta", (a["job"], a["what"])))
+                caller.append((e["seq"], t, "phase", a.get("phase") or a.get("name")))
+
 
 
     if any(ev == "file.submit" for _, _, ev, _ in base_evs):
@@ -1255,6 +1253,9 @@ def replay(jobs: Dict[int, Job], caller: List[CallerEvent], p: Params,
         "ssd_dram_busy_ns": sim.dram_busy,
         "link_busy_ns": dict(sim.dies.link_busy),
         "lun": {op: st.summary(p, elapsed) for op, st in sim.dies.stats.items()},
+        "ftl_saved_ns": ftl_saved_ns,
+        "phase_ns": phase_ns,
+        "phase_sub": phase_sub,
     }
 
 
@@ -1738,7 +1739,7 @@ def _run(a: argparse.Namespace, p: Params) -> int:
           f"link={p.link_gbps:g} GB/s/direction "
           f"dies={p.nch}x{p.nlun} page={p.page // 1024} KiB")
     if not extras:
-        print()
+
         print(f"{'SSD wait (exposed)':24}{fmt_t(res['ssd_wait_ns']):>14}")
         for op in ("read", "write", "other"):
             if op in res["ssd_wait_by_op"]:
