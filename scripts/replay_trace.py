@@ -101,7 +101,6 @@ Options:
                            flash geometry (must match FEMU and the host FTL)
     --allow-orphan-waits   a wait on a job submitted before this epoch counts
                            as already complete, instead of stopping with an error
-    --bounce               also replay without GDS (host bounce buffer), side by side
     --copy-gbps 25         bounce copy bandwidth, GB/s (PCIe Gen4 x16 ~ 25)
     --copy-ns 3000         fixed cost per bounce copy; measure both with
                            scripts/bench_copy.cu on the GPU machine
@@ -254,7 +253,6 @@ class Params:
     nlun: int = 8
     pages_per_block: int = 512
     blocks: int = 1024
-    bounce: bool = False         # no GDS: one host <-> GPU copy per I/O
     bounce_mode: Optional[str] = None          # worst --> 1 bounce per IO / best --> uses 64 min bounce buffer with coalesced ios
     copy_gbps: float = 25.0
     copy_ns: float = 1629.0
@@ -971,7 +969,7 @@ class Simulator:
         start = max(enq, self.lock_free_at)
         p = self.p
         ios = all_ios(job, p)
-        if not p.bounce:
+        if not p.bounce_mode:
             t = self.dies.run(ios, start + job.setup, p.q, p.c_sub_ns)
             if job.dram_bytes and p.ssd_dram_gbps:
                 # Next to the flash I/Os. Only one job uses the SSD at a time.
@@ -1541,7 +1539,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 1
     Progress.enabled = not a.quiet
     Progress.stage = 0
-    Progress.stages = 4 + bool(a.bounce) + 3 * bool(a.ssd_dram) + 2 * bool(a.compute)
+    Progress.stages = 4 + int(a.bounce_worst) + int(a.bounce_best) + 3 * bool(a.ssd_dram) + 2 * bool(a.compute)
     try:
         return _run(a, p)
     finally:
@@ -1584,14 +1582,13 @@ def _run(a: argparse.Namespace, p: Params) -> int:
     grad_hot = grad_io(hot_jobs, p) if hot else None
     try:
         res = replay(jobs, caller, p, allow_orphans=a.allow_orphan_waits,
-                     label="replay (GDS)" if a.bounce else
+                     label="replay (GDS)" if has_bounce else
                            "replay (flash only)" if hot else "replay")
         bres = None                          # the second replay, if any
         extras: List[Tuple[str, dict]] = []
         if hot:
             jobs = hot_jobs                  # die balance below: with the SSD DRAM
-            extras = replay(jobs, caller, p, allow_orphans=a.allow_orphan_waits,
-                          label="replay (SSD DRAM)")
+            extras.append(("SSD DRAM", replay(jobs, caller, p, allow_orphans=a.allow_orphan_waits, label="replay (SSD DRAM)")))
 
         if a.bounce_best:
             pb_best = Params(**{**vars(p), "bounce_mode": "best"})
@@ -1721,7 +1718,7 @@ def _run(a: argparse.Namespace, p: Params) -> int:
                   f"ops spread evenly {fmt_t(b['spread_ns']):>12}   "
                   f"distinct pages spread evenly {fmt_t(b['distinct_spread_ns']):>12}")
     print("\nLUN parallelism (die model"
-          + (", with the SSD DRAM)" if hot else ", GDS replay)" if bres is not None else ")"))
+          + (", with the SSD DRAM)" if hot else ", GDS replay)" if bool(extras) else ")"))
     lun = (bres if hot else res)["lun"]
     for op in ("read", "write"):
         if op in lun:
