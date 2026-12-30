@@ -223,6 +223,7 @@ EPOCH_MARKS = ("epoch.begin", "epoch.end")
 GRAD_JOBS = ("write.gradient", "gradient.own", "gradient.others")
 GRAD_DEDUP_JOBS = ("write.gradient.rows", "gradient.rmw_read")
 HOST_IO_BYTES = 128 * 1024   # GPU_WRITE_MAX_IO in async_transfer.cu
+NVME_WINDOW = 64 << 20       # 64mb staging window for bounce-path nvme reads
 
 # Base file I/O: constants of csrc/cpu/io_uring_engine.cpp and StorageBackend
 FILE_REQ_BYTES = 8 << 20     # kChunk
@@ -254,6 +255,7 @@ class Params:
     pages_per_block: int = 512
     blocks: int = 1024
     bounce: bool = False         # no GDS: one host <-> GPU copy per I/O
+    bounce_mode: Optional[str] = None          # worst --> 1 bounce per IO / best --> uses 64 min bounce buffer with coalesced ios
     copy_gbps: float = 25.0
     copy_ns: float = 1629.0
     ssd_dram_gbps: float = 0.0   # 0: SSD DRAM accesses take no time
@@ -917,6 +919,25 @@ def io_groups(ios: List[Io]) -> List[List[int]]:
     return groups
 
 
+def window_groups(ios: List[Io], window_bytes: int = NVME_WINDOW) -> List[List[int]]:
+    """Group adjacent MDTS pieces into contiguous staging windows up to window_bytes,
+    matching gather_partitions_nvme_async's 64 MiB NVME_WINDOW coalescing."""
+    groups: List[List[int]] = []
+    cur: List[int] = []
+    used = 0
+    for k, io in enumerate(ios):
+        if cur and used + io.bytes > window_bytes:
+            groups.append(cur)
+            cur = []
+            used = 0
+        cur.append(k)
+        used += io.bytes
+    if cur:
+        groups.append(cur)
+    return groups
+
+
+
 # ---------------------------------------------------------------------------
 # Simulator + replay (pass 2)
 # ---------------------------------------------------------------------------
@@ -959,10 +980,10 @@ class Simulator:
                 t = max(t, start + job.setup + cost)
             data = t
         elif job.op == "write":
-            # GPU -> bounce buffer, per I/O from when the job is ready (the copy
-            # engine does not need the SSD); each write starts once copied.
+            # worst : D2H copy per IO, best : 1 coalesced D2H copy per 64mb buffer
+            groups = io_groups(ios) if p.bounce_mode == "worst" else window_groups(ios)
             ready = [0.0] * len(ios)
-            for g in io_groups(ios):
+            for g in groups:
                 cost = p.copy_cost(sum(ios[k].bytes for k in g))
                 s = max(enq, self.d2h_free)
                 self.d2h_free = s + cost
@@ -972,18 +993,23 @@ class Simulator:
             t = self.dies.run(ios, start + job.setup, p.q, p.c_sub_ns, ready=ready)
             data = t
         else:
-            # bounce buffer -> GPU, per I/O in completion order
+            # worst : D2H copy per IO, best : 1 coalesced D2H copy per 64mb buffer
             done: List[float] = []
             t = self.dies.run(ios, start + job.setup, p.q, p.c_sub_ns, done=done)
             data = t
-            per_io = sorted((max(done[k] for k in g), sum(ios[k].bytes for k in g))
-                            for g in io_groups(ios))
-            for c, nbytes in per_io:
+            groups = io_groups(ios) if p.bounce_mode == "worst" else window_groups(ios)
+            per_chunk = sorted((max(done[k] for k in g), sum(ios[k].bytes for k in g)) for g in groups)
+
+            if p.bounce_mode == "worst":
+                per_chunk.sort()
+
+            for c, nbytes in per_chunk:
                 cost = p.copy_cost(nbytes)
                 s = max(c, self.h2d_free)
                 self.h2d_free = s + cost
                 self.h2d_busy += cost
                 data = max(data, self.h2d_free)
+
         self.lock_free_at = t                # the SSD is free once the flash is done
         job.end = data + job.post
         job.complete = True
@@ -1463,6 +1489,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--blocks", type=int, default=1024)
     ap.add_argument("--allow-orphan-waits", action="store_true")
     ap.add_argument("--bounce", action="store_true")
+    ap.add_argument("--bounce-worst", action="store_true",
+                    help="also replay worst-case non-GDS (one bounce copy per I/O)")
+    ap.add_argument("--bounce-best", action="store_true",
+                    help="also replay best-case non-GDS (one coalesced copy per 64 MiB window)")
+
     ap.add_argument("--copy-gbps", type=float, default=25.0)
     ap.add_argument("--copy-ns", type=float, default=3000.0)
     ap.add_argument("--ssd-dram", type=str, default=None, metavar="SIZE")
@@ -1479,6 +1510,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                page=a.page, nch=a.nch, nlun=a.nlun,
                pages_per_block=a.pages_per_block, blocks=a.blocks,
                copy_gbps=a.copy_gbps, copy_ns=a.copy_ns, ssd_dram_gbps=a.ssd_dram_gbps)
+
+    has_bounce = a.bounce_worst or a.bounce_best
+
     if a.ssd_dram is not None:
         err = None
         try:
@@ -1489,6 +1523,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             err = "--ssd-dram needs --partition-cache (the .pt file of the traced run)"
         elif a.bounce:
             err = "use --ssd-dram and --bounce in separate runs"
+        elif has_bounce:
+            err = "use --ssd-dram and --bounce-worst/--bounce-best in separate runs"
         elif a.ssd_dram_gbps < 0:
             err = "--ssd-dram-gbps must be >= 0"
         if err:
@@ -1526,9 +1562,10 @@ def _run(a: argparse.Namespace, p: Params) -> int:
               file=sys.stderr)
         return 1
     base = is_base(jobs)
-    if base and a.bounce:
-        print("error: --bounce compares GDS with a host bounce buffer; base has no GDS path",
-              file=sys.stderr)
+    has_bounce = a.bounce_worst or a.bounce_best
+    if base and has_bounce:
+        print("error: --bounce-worst/--bounce-best compares GDS with a host bounce buffer; "
+              "base has no GDS path", file=sys.stderr)
         return 1
     if base and a.ssd_dram:
         print("error: --ssd-dram works on ours traces only; base adds its gradients up in "
@@ -1550,14 +1587,22 @@ def _run(a: argparse.Namespace, p: Params) -> int:
                      label="replay (GDS)" if a.bounce else
                            "replay (flash only)" if hot else "replay")
         bres = None                          # the second replay, if any
+        extras: List[Tuple[str, dict]] = []
         if hot:
             jobs = hot_jobs                  # die balance below: with the SSD DRAM
-            bres = replay(jobs, caller, p, allow_orphans=a.allow_orphan_waits,
+            extras = replay(jobs, caller, p, allow_orphans=a.allow_orphan_waits,
                           label="replay (SSD DRAM)")
-        if a.bounce:
-            pb = Params(**{**vars(p), "bounce": True})
-            bres = replay(jobs, caller, pb, allow_orphans=a.allow_orphan_waits,
-                          label="replay (bounce)")
+
+        if a.bounce_best:
+            pb_best = Params(**{**vars(p), "bounce_mode": "best"})
+            extras.append(("bounce-best", replay(jobs, caller, pb_best,
+                                                 allow_orphans=a.allow_orphan_waits,
+                                                 label="replay (bounce-best)")))
+        if a.bounce_worst:
+            pb_worst = Params(**{**vars(p), "bounce_mode": "worst"})
+            extras.append(("bounce-worst", replay(jobs, caller, pb_worst,
+                                                  allow_orphans=a.allow_orphan_waits,
+                                                  label="replay (bounce-worst)")))
     except OrphanWait as e:
         Progress.end_line()
         print(f"error: {e}", file=sys.stderr)
@@ -1566,15 +1611,18 @@ def _run(a: argparse.Namespace, p: Params) -> int:
     comp = compute_breakdown(a.path, caller) if a.compute else None
 
     if a.json:
-        (bres if hot else res)["die_balance"] = bal
+        (extras[0][1] if hot else res)["die_balance"] = bal
         if comp is not None:
             res["compute_breakdown"] = comp
         res["gradient_io"] = grad
         if hot:
-            bres["hot_rows"] = hot
-            bres["gradient_io"] = grad_hot
-        if bres is not None:
-            res["ssd_dram" if hot else "bounce"] = bres
+            extras[0][1]["hot_rows"] = hot
+            extras[0][1]["gradient_io"] = grad_hot
+            res["ssd_dram"] = extras[0][1]
+        else:
+            for name, r in extras:
+                res[name.replace("-","_")] = r
+
         res["params"] = vars(a)
         print(json.dumps(res))
         return 0
@@ -1589,7 +1637,7 @@ def _run(a: argparse.Namespace, p: Params) -> int:
           f"read={fmt_t(p.read_lat_ns)} write={fmt_t(p.write_lat_ns)} "
           f"link={p.link_gbps:g} GB/s/direction "
           f"dies={p.nch}x{p.nlun} page={p.page // 1024} KiB")
-    if bres is None:
+    if not extras:
         print()
         print(f"{'SSD wait (exposed)':24}{fmt_t(res['ssd_wait_ns']):>14}")
         for op in ("read", "write", "other"):
@@ -1606,34 +1654,54 @@ def _run(a: argparse.Namespace, p: Params) -> int:
     else:
         if hot:
             print_hot_rows(hot, p)
-            names = ("flash only", "SSD DRAM", "difference")
+            base_col = "flash_only"
         else:
-            print(f"bounce  one copy per I/O: {fmt_t(p.copy_ns)} + bytes / {p.copy_gbps:g} GB/s")
-            names = ("GDS", "bounce", "bounce - GDS")
+            if a.bounce_best:
+                print(f"bounce-best   1 copy per {NVME_WINDOW >> 20} MiB window: "
+                      f"{fmt_t(p.copy_ns)} + bytes / {p.copy_gbps:g} GB/s")
+            if a.bounce_worst:
+                print(f"bounce-worst  1 copy per I/O: "
+                      f"{fmt_t(p.copy_ns)} + bytes / {p.copy_gbps:g} GB/s")
+            base_col = "GDS"
+
         print()
-        print(f"{'':24}{names[0]:>14}{names[1]:>14}{names[2]:>16}")
 
-        def row(label: str, g: float, b: float) -> None:
-            print(f"{label:24}{fmt_t(g):>14}{fmt_t(b):>14}{fmt_t(b - g):>16}")
+        hdr = f"{'':24}{base_col:>14}" + "".join(
+            f"{name:>14}{name + ' - ' + base_col:>18}" for name, _ in extras
+        )
+        print("\n" + hdr)
 
-        row("SSD wait (exposed)", res["ssd_wait_ns"], bres["ssd_wait_ns"])
+        def row(label: str, key: str, sub: Optional[str] = None) -> None:
+            g = res[key][sub] if sub else res[key]
+            line = f"{label:24}{fmt_t(g):>14}"
+            for _, r in extras:
+                b = r[key].get(sub, 0.0) if sub else r[key]
+                line += f"{fmt_t(b):>14}{fmt_t(b - g):>18}"
+            print(line)
+
+        row("SSD wait (exposed)", "ssd_wait_ns")
         for op in ("read", "write", "other"):
             if op in res["ssd_wait_by_op"]:
-                row("  " + op, res["ssd_wait_by_op"][op], bres["ssd_wait_by_op"].get(op, 0.0))
-        row("compute (from trace)", res["compute_ns"], bres["compute_ns"])
-        row("epoch time", res["epoch_ns"], bres["epoch_ns"])
-        row("job time, mean", res["job_ns_mean"], bres["job_ns_mean"])
+                row("  " + op, "ssd_wait_by_op", op)
+        row("compute (from trace)", "compute_ns")
+        row("epoch time", "epoch_ns")
+        row("job time, mean", "job_ns_mean")
+
+
         if hot:
+            bres = extras[0][1]
             for op in ("read", "write"):
                 g, b = (r["lun"].get(op, {}).get("pages", 0) for r in (res, bres))
-                print(f"{'flash page ' + op + 's':24}{g:>14,}{b:>14,}{b - g:>16,}")
+                print(f"{'flash page ' + op + 's':24}{g:>14,}{b:>14,}{b - g:>18,}")
             if p.ssd_dram_gbps:
                 print(f"{'SSD DRAM busy':24}{'':>14}{fmt_t(bres['ssd_dram_busy_ns']):>14}")
         else:
-            print(f"{'copy engine busy':24}{'':>14}"
-                  f"{'H2D ' + fmt_t(bres['copy_busy_ns']['h2d']):>16}"
-                  f"{'D2H ' + fmt_t(bres['copy_busy_ns']['d2h']):>16}")
+            for name, r in extras:
+                print(f"{name + ' copy engine':24}{'':>14}"
+                      f"{'H2D ' + fmt_t(r['copy_busy_ns']['h2d']):>16}"
+                      f"{'D2H ' + fmt_t(r['copy_busy_ns']['d2h']):>16}")
         print("(job time: from a job being ready to its data being in place, mean over jobs)")
+
 
     rule = ("commands after the MDTS split, one page op per page an I/O touches"
             + ("; gradient = grad_* files the partition cache spilled and read back"
