@@ -320,6 +320,7 @@ class Job:
     enq: float = 0.0
     end: float = 0.0
     complete: bool = False
+    what: str = ""
 
     def batch(self, b: int) -> Batch:
         bt = self.batches.get(b)
@@ -415,6 +416,15 @@ def load_trace(path: str) -> Tuple[Dict[int, Job], List[CallerEvent]]:
                 key = a.get("key") or ""
                 if key.startswith(FTL_PARALLEL_PREFIXES):
                     caller.append((e["seq"], t, "ftl_begin" if ev == "begin" else "ftl_end", key))
+
+            elif ev == "phase":
+                caller.append((e["seq"], t, "phase", a.get("phase")))
+            elif ev == "job":
+                if a.get("what") in GRAD_JOBS or a.get("what") in GRAD_DEDUP_JOBS:
+                    grads[a["job"]] = a
+                if "job" in a and a.get("what"):
+                    caller.append((e["seq"], t, "job_meta", (a["job"], a["what"])))
+
 
     if any(ev == "file.submit" for _, _, ev, _ in base_evs):
         load_base(sorted(base_evs, key=lambda x: x[0]), jobs, caller)
@@ -1093,19 +1103,47 @@ def replay(jobs: Dict[int, Job], caller: List[CallerEvent], p: Params,
     in_wait = False
     ftl_depth = 0
     ftl_saved_ns = 0.0
+    phase = "other"
+    phase_ns: Dict[str, float] = {}
+    phase_sub: Dict[str, Dict[str, float]] = {}
+    in_ftl = 0
+
+    def add_phase(ph: str, bucket: str, amount: float) -> None:
+        if amount <= 0:
+            return
+        phase_ns[ph] = phase_ns.get(ph, 0.0) + amount
+        d = phase_sub.setdefault(ph, {})
+        d[bucket] = d.get(bucket, 0.0) + amount
+
     prev_t: Optional[int] = None
     n_waits = n_orphans = n_overlap = 0
     replay_epoch: Optional[float] = None
 
     for _seq, t, ev, jid in caller:
         if not in_wait and prev_t is not None:
-            st = t - prev_t
+            dt = t - prev_t
             if ftl_depth > 0 and p.ftl_threads > 1:
                 scaled = dt / p.ftl_threads
                 ftl_saved_ns += dt - scaled
                 dt = scaled
             time += dt                          # caller not blocked: compute / CPU, as measured
+            add_phase(phase, "ftl" if in_ftl > 0 else "compute", dt)
         prev_t = t                              # at wait_end this drops the measured wait
+
+        if ev == "phase":
+            phase = jid or "other"
+        elif ev == "job_meta":
+            j_idx, j_what = jid
+            if j_idx in jobs:
+                jobs[j_idx].what = j_what
+
+        elif ev == "ftl_begin":
+            ftl_depth += 1
+            in_ftl += 1
+        elif ev == "ftl_end":
+            ftl_depth = max(0, ftl_depth - 1)
+            in_ftl = max(0, in_ftl - 1)
+            
 
         if ev == "gds.submit":
             sim.advance(time)
@@ -1133,6 +1171,14 @@ def replay(jobs: Dict[int, Job], caller: List[CallerEvent], p: Params,
                 exposed += stall
                 exposed_op[op] += stall
                 time = max(time, end)
+
+                if op == "write":
+                    bucket = "write"
+                elif "gradient" in job.what or (job.grad is not None):
+                    bucket = "read_grad"
+                else:
+                    bucket = "read_feat"
+                add_phase(phase, bucket, stall)
 
         elif ev == "gds.wait_end":
             in_wait = False
@@ -1565,6 +1611,36 @@ def main(argv: Optional[List[str]] = None) -> int:
         Progress.enabled = False
         Progress.stages = 0
 
+def print_decomposition(r: dict, title: str) -> None:
+    tot = r["epoch_ns"] or 1.0
+    pns = r.get("phase_ns", {})
+    psub = r.get("phase_sub", {})
+    fwd = pns.get("forward", 0.0)
+    loss = pns.get("loss", 0.0)
+    bwd = pns.get("backward", 0.0)
+
+    print(f"\nruntime decomposition ({title})")
+    print(f"  [forward {fwd / tot:5.1%} | loss {loss / tot:5.1%} | backward {bwd / tot:5.1%}]"
+          f"  (total {fmt_t(tot)})")
+
+    if fwd > 0:
+        f = psub.get("forward", {})
+        f_read = f.get("read_feat", 0.0) + f.get("read_grad", 0.0)
+        print("  Forward:")
+        print(f"    [FTL {f.get('ftl', 0.0) / fwd:5.1%} | "
+              f"gather/read SSD {f_read / fwd:5.1%} | "
+              f"compute {f.get('compute', 0.0) / fwd:5.1%} | "
+              f"write {f.get('write', 0.0) / fwd:5.1%}]  ({fmt_t(fwd)})")
+
+    if bwd > 0:
+        b = psub.get("backward", {})
+        print("  Backward:")
+        print(f"    [FTL {b.get('ftl', 0.0) / bwd:5.1%} | "
+              f"read feat/act {b.get('read_feat', 0.0) / bwd:5.1%} | "
+              f"read grad {b.get('read_grad', 0.0) / bwd:5.1%} | "
+              f"compute {b.get('compute', 0.0) / bwd:5.1%} | "
+              f"write {b.get('write', 0.0) / bwd:5.1%}]  ({fmt_t(bwd)})")
+
 
 def _run(a: argparse.Namespace, p: Params) -> int:
     jobs, caller = load_trace(a.path)
@@ -1621,10 +1697,9 @@ def _run(a: argparse.Namespace, p: Params) -> int:
                                                   allow_orphans=a.allow_orphan_waits,
                                                   label="replay (bounce-worst)")))
 
-        if res["ftl_saved_ns"]:
-                print(f"{'FTL saved (' + str(p.ftl_threads) + ' thr)':24}{fmt_t(res['ftl_saved_ns']):>14}")
+        
 
-                
+
     except OrphanWait as e:
         Progress.end_line()
         print(f"error: {e}", file=sys.stderr)
@@ -1633,6 +1708,9 @@ def _run(a: argparse.Namespace, p: Params) -> int:
     comp = compute_breakdown(a.path, caller) if a.compute else None
 
     if a.json:
+        if res["ftl_saved_ns"]:
+            print(f"{'FTL saved (' + str(p.ftl_threads) + ' thr)':24}{fmt_t(res['ftl_saved_ns']):>14}")
+
         (extras[0][1] if hot else res)["die_balance"] = bal
         if comp is not None:
             res["compute_breakdown"] = comp
@@ -1728,6 +1806,11 @@ def _run(a: argparse.Namespace, p: Params) -> int:
     rule = ("commands after the MDTS split, one page op per page an I/O touches"
             + ("; gradient = grad_* files the partition cache spilled and read back"
                if base else ""))
+
+    print_decomposition(res, base_col if extras else "GDS")
+    for name, r in extras:
+        print_decomposition(r, name)
+
     print_grad_io(grad, ("flash only; " if hot else "") + rule)
     if hot:
         print_grad_io(grad_hot, "with the SSD DRAM; hot rows never reach the flash")
