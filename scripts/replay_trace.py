@@ -234,6 +234,8 @@ FILE_ALIGN = 64 * 1024       # files start at a multiple of this (whole flash pa
 BASE_GRAD_PREFIX = "grad_"
 BASE_GRAD_JOBS = ("file.write.gradient", "file.read.gradient")
 
+FTL_PARALLEL_PREFIXES = ("ftl.translate", "ftl.runs")
+
 
 # ---------------------------------------------------------------------------
 # Parameters
@@ -257,6 +259,7 @@ class Params:
     copy_gbps: float = 25.0
     copy_ns: float = 1629.0
     ssd_dram_gbps: float = 0.0   # 0: SSD DRAM accesses take no time
+    ftl_threads: int = 1 
 
     @property
     def ndies(self) -> int:
@@ -408,6 +411,11 @@ def load_trace(path: str) -> Tuple[Dict[int, Job], List[CallerEvent]]:
                 base_evs.append((e["seq"], t, ev, a))
             elif ev in EPOCH_MARKS:
                 caller.append((e["seq"], t, ev, None))
+            elif ev in ("begin", "end"):
+                key = a.get("key") or ""
+                if key.startswith(FTL_PARALLEL_PREFIXES):
+                    caller.append((e["seq"], t, "ftl_begin" if ev == "begin" else "ftl_end", key))
+
     if any(ev == "file.submit" for _, _, ev, _ in base_evs):
         load_base(sorted(base_evs, key=lambda x: x[0]), jobs, caller)
     caller.sort(key=lambda x: x[0])
@@ -1083,13 +1091,20 @@ def replay(jobs: Dict[int, Job], caller: List[CallerEvent], p: Params,
     hidden_max = 0.0            # base: SSD time saved while kernels were running
     block_t, block_stall = 0, 0.0   # base: the SSD call the caller is in
     in_wait = False
+    ftl_depth = 0
+    ftl_saved_ns = 0.0
     prev_t: Optional[int] = None
     n_waits = n_orphans = n_overlap = 0
     replay_epoch: Optional[float] = None
 
     for _seq, t, ev, jid in caller:
         if not in_wait and prev_t is not None:
-            time += t - prev_t                  # caller not blocked: compute / CPU, as measured
+            st = t - prev_t
+            if ftl_depth > 0 and p.ftl_threads > 1:
+                scaled = dt / p.ftl_threads
+                ftl_saved_ns += dt - scaled
+                dt = scaled
+            time += dt                          # caller not blocked: compute / CPU, as measured
         prev_t = t                              # at wait_end this drops the measured wait
 
         if ev == "gds.submit":
@@ -1500,6 +1515,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--compute", action="store_true")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--quiet", action="store_true")
+    ap.add_argument("--ftl-threads", type=int, default=1,
+                help="scale parallel host FTL timers (ftl.translate*, ftl.runs*) by N threads")
+
     a = ap.parse_args(argv)
 
     p = Params(q=a.q, mdts=a.mdts, c_sub_ns=a.c_sub_ns, sub_batch=a.sub_batch,
@@ -1507,7 +1525,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                write_lat_ns=a.write_lat_ns, link_gbps=a.link_gbps,
                page=a.page, nch=a.nch, nlun=a.nlun,
                pages_per_block=a.pages_per_block, blocks=a.blocks,
-               copy_gbps=a.copy_gbps, copy_ns=a.copy_ns, ssd_dram_gbps=a.ssd_dram_gbps)
+               copy_gbps=a.copy_gbps, copy_ns=a.copy_ns, ssd_dram_gbps=a.ssd_dram_gbps, ftl_threads=a.ftl_threads)
 
     has_bounce = a.bounce_worst or a.bounce_best
 
@@ -1569,6 +1587,11 @@ def _run(a: argparse.Namespace, p: Params) -> int:
         print("error: --ssd-dram works on ours traces only; base adds its gradients up in "
               "host DRAM", file=sys.stderr)
         return 1
+
+    if res["ftl_saved_ns"]:
+        print(f"{'FTL saved (' + str(p.ftl_threads) + ' thr)':24}{fmt_t(res['ftl_saved_ns']):>14}")
+
+
     hot = None
     if a.ssd_dram:
         try:
